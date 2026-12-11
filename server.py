@@ -114,6 +114,11 @@ def make_server(port=8787, data=None, owner_url=None, *, restart_enabled=False):
                     identity = route[1]
                     if len(route) == 2 and self.command == 'GET':
                         return self.respond(service.comparisons.public(service.comparisons.load(identity)))
+                    if route[2:] == ['extend']:
+                        if self.command == 'GET':
+                            return self.respond(service.comparisons.extension_options(identity))
+                        if self.command == 'POST':
+                            return self.respond(service.comparisons.extend(identity, value.get('checkpoints')), 202)
                     if len(route) == 3 and self.command == 'POST':
                         if route[2] == 'delete':
                             return self.respond(service.comparisons.delete(identity))

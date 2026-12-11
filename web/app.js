@@ -40,7 +40,9 @@ const isVisible=origin=>isCurrent(origin)&&origin.route===routeVersion;
 const state = {projects:[], catalog:null, settings:null, current:null, tab:'setup', dirty:false, saving:null, timer:null, connection:null, recovered:false};
 const previewMethods=createPreviewMethods({api:async path=>{await save();return api(path);},getProject:()=>state.current?.project,render:()=>{if(state.tab==='training')render();}});
 const createNewProject = newProjectAction({state,save,api,selectProject,toast});
-const comparisons=checkpointComparison({api,modal,toast,refreshResults:async()=>{const origin=context();views.write(origin.project,{comparison:null});resultsData=null;await loadResults(resultsJob);if(isVisible(origin))render();}});
+const comparisons=checkpointComparison({api,modal,toast,
+  hasContinuation:id=>Boolean(state.current?.jobs.find(job=>job.id===id)?.continuations?.length),
+  refreshResults:async()=>{const origin=context();views.write(origin.project,{comparison:null});resultsData=null;await loadResults(resultsJob);if(isVisible(origin))render();}});
 const openSetup = setupWizard({api, state, toast, onSaved:()=>{checkConnections().catch(()=>{});refresh().then(render).catch(()=>{});}});
 const icons = {character:'◎',object:'◇',style:'✧',concept:'↔'};
 const draftKey = id => `lora-studio.draft.${id}`;

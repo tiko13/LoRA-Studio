@@ -52,6 +52,164 @@ class ComparisonCase(unittest.TestCase):
         self.service.job_lock.release()
         return self.manager.load(data['id'])
 
+    def continue_run(self):
+        self.job['continuations'] = [{'from_step': 100, 'total': 150, 'created': time.time()}]
+        self.service.store.put_item('jobs', self.job)
+        folder = self.run / 'output/continuation-1' / self.output.name
+        folder.mkdir(parents=True)
+        for step in (100, 125, 150):
+            weights(folder / f'checkpoint_{step:09}.safetensors', step)
+        (folder / 'incomplete.safetensors').write_bytes(b'partial')
+        return folder
+
+    def test_three_frozen_shots_share_a_seed_and_mix_caption_sources(self):
+        manifest = {'project': {'model': 'krea2', 'trigger': 'synth-person'}, 'images': [
+            {'caption': 'synth-person, wearing a canvas jacket, beside a white wall.', 'manual': True},
+            {'caption': 'synth-person, smiling in soft daylight.', 'manual': True},
+            {'caption': 'synth-person, standing by the steps, in a tiled courtyard.',
+             'caption_facts': [{'attribute': 'pose', 'text': 'standing by the steps'},
+                               {'attribute': 'background', 'text': 'in a tiled courtyard'}]},
+            {'included': False, 'caption': 'synth-person, wearing a paper crown.'}]}
+        (self.run / 'manifest.json').write_text(json.dumps(manifest))
+        with patch.object(self.manager, 'workflow_catalog', return_value=self.catalog['workflows']):
+            self.catalog = self.manager.catalog(self.job['id'])
+        prompts = self.catalog['prompts']
+        for text, frame in zip(prompts, ['Face close-up', 'Medium waist-up portrait', 'Full-body picture']):
+            self.assertIn(frame, text)
+            self.assertIn('synth-person', text)
+            self.assertNotIn('paper crown', text)
+            self.assertGreaterEqual(sum(any(word in text for word in group) for group in
+                [('canvas jacket', 'white wall'), ('smiling', 'soft daylight'), ('steps', 'courtyard')]), 2)
+        del self.value['prompt'], self.value['seeds']
+        data = self.create()
+        self.assertEqual(data['settings']['seeds'], [42])
+        self.assertEqual(len(data['cells']), 9)
+        for cell in data['cells']:
+            graph = cell_graph(data, cell)
+            self.assertEqual(graph['1']['inputs']['prompt'], prompts[cell['prompt_index']])
+            self.assertEqual(graph['4']['inputs']['seed'], 42)
+            color = ['red', 'green', 'blue'][cell['prompt_index']]
+            name = cell['id'] + '.png'
+            Image.new('RGB', (32, 32), color).save(self.manager.directory(data['id'])/'images'/name)
+            cell.update(images=[name], status='complete')
+        self.manager.save({**data, 'status': 'complete'})
+        with Image.open(self.manager.composite(data['id'])) as grid:
+            self.assertEqual(grid.height, 960)
+            self.assertEqual([grid.getpixel((228, 195+i*300)) for i in range(3)],
+                             [(255, 0, 0), (0, 128, 0), (0, 0, 255)])
+        self.continue_run()
+        options = self.manager.extension_options(data['id'])
+        self.assertEqual(options['rows'], 3)
+        chosen = options['checkpoints'][0]['path']
+        with patch('studio.comparisons.MAX_CELLS', 11), self.assertRaisesRegex(ValueError, 'at most'):
+            self.manager.extend(data['id'], [chosen])
+        with patch.object(self.manager, 'launch'):
+            extended = self.manager.extend(data['id'], [chosen])
+            self.service.job_lock.release()
+            copied = self.manager.action(data['id'], 'rerun')
+            self.service.job_lock.release()
+        for record in [self.manager.load(extended['id']), self.manager.load(copied['id'])]:
+            self.assertEqual([cell_graph(record, c)['1']['inputs']['prompt'] for c in record['cells']], prompts*4)
+
+    def test_legacy_saved_grid_keeps_its_prompt_and_seeds(self):
+        data = self.create()
+        data['settings']['prompt'], = data['settings'].pop('prompts')
+        for cell in data['cells']:
+            del cell['prompt_index']
+        self.manager.save({**data, 'status': 'complete'})
+        self.assertEqual(self.manager.extension_options(data['id'])['rows'], 2)
+        with patch.object(self.manager, 'launch'):
+            copied = self.manager.action(data['id'], 'rerun')
+            self.service.job_lock.release()
+        copied = self.manager.load(copied['id'])
+        for cell in copied['cells']:
+            self.assertEqual(cell_graph(copied, cell)['1']['inputs']['prompt'], self.value['prompt'])
+
+    def test_extend_appends_selected_columns_and_only_submits_their_frozen_graphs(self):
+        self.value.update(steps=31, cfg=3.5)
+        data = self.create()
+        identity = data['id']
+        self.manager.freeze(data)
+        for cell in data['cells']:
+            name = cell['id'] + '.png'
+            Image.new('RGB', (32, 32), 'red').save(self.manager.directory(identity) / 'images' / name)
+            cell.update(status='complete', images=[name])
+        self.manager.save({**data, 'status': 'complete'})
+        self.continue_run()
+        for original in self.value['checkpoints']:
+            (self.run / original).unlink()
+        options = self.manager.extension_options(identity)['checkpoints']
+        self.assertEqual([c['label'] for c in options], ['Step 125', 'Step 150'])
+        chosen = options[1]['path']
+        graphs = []
+        def remote(url, payload=None, **kwargs):
+            if url.endswith('/begin'): return {'token': 'lease', 'active': True}
+            if url.endswith('/register'): return {'checkpoint_id': 'new'}
+            if url.endswith('/prompt'):
+                graphs.append(payload['prompt'])
+                return {'prompt_id': str(len(graphs))}
+            if url.endswith('/end'): return {}
+            self.fail('Unexpected comparison request')
+        def finish(manifest, cell):
+            cell.update(status='complete')
+        with patch.object(self.manager, 'launch') as launch:
+            extended = self.manager.extend(identity, [chosen, chosen])
+        first = len(data['columns'])
+        launch.assert_called_once_with(identity, prepare=True, first_column=first)
+        with patch('studio.comparisons.request', side_effect=remote), patch.object(self.manager, 'wait_cell', side_effect=finish):
+            self.manager.worker(identity, True, first_column=first)
+        saved = self.manager.load(identity)
+        self.assertEqual(saved['status'], 'complete')
+        self.assertEqual(extended['id'], identity)
+        self.assertEqual(saved['columns'][:first], data['columns'])
+        self.assertEqual(saved['columns'][first]['path'], chosen)
+        self.assertEqual(saved['cells'][:len(data['cells'])], data['cells'])
+        self.assertEqual(graphs, [cell_graph(data, {'seed': s}, 'new') for s in self.value['seeds']])
+        self.assertEqual(self.manager.extension_options(identity)['checkpoints'], options[:1])
+        with Image.open(self.manager.composite(identity)) as grid:
+            self.assertEqual(grid.width, 100 + 256 * (first + 1))
+        with self.assertRaises(ValueError):
+            self.manager.extend(identity, [chosen])
+        # A later extension of a stopped grid leaves its unfinished old tiles alone.
+        saved['cells'][0].update(status='pending', images=[])
+        self.manager.save({**saved, 'status': 'stopped'})
+        with patch.object(self.manager, 'launch'):
+            self.manager.extend(identity, [options[0]['path']])
+        graphs.clear()
+        with patch('studio.comparisons.request', side_effect=remote), patch.object(self.manager, 'wait_cell', side_effect=finish):
+            self.manager.worker(identity, True, first_column=len(saved['columns']))
+        later = self.manager.load(identity)
+        self.assertEqual(len(graphs), len(self.value['seeds']))
+        self.assertEqual(later['cells'][:len(saved['cells'])], saved['cells'])
+        self.assertEqual(later['status'], 'stopped')
+        self.assertEqual(self.manager.extension_options(identity)['checkpoints'], [])
+
+    def test_extension_revalidates_current_inventory_and_capacity_before_mutating(self):
+        data = self.create()
+        identity = data['id']
+        folder = self.continue_run()
+        self.manager.save({**data, 'status': 'stopped'})
+        candidates = self.manager.extension_options(identity)['checkpoints']
+        chosen = candidates[0]['path']
+        (self.run / candidates[1]['path']).unlink()
+        before = self.manager.load(identity)
+        for selection in ([], 'invalid', [chosen, candidates[1]['path']], [data['columns'][1]['path']],
+                          [(folder / 'checkpoint_000000100.safetensors').relative_to(self.run).as_posix()]):
+            with self.assertRaises(ValueError):
+                self.manager.extend(identity, selection)
+        with patch('studio.comparisons.MAX_CELLS', len(data['cells'])+1), self.assertRaisesRegex(ValueError, 'at most'):
+            self.manager.extend(identity, [chosen])
+        self.assertEqual(self.manager.load(identity), before)
+        self.assertFalse(self.service.job_lock.locked())
+        self.manager.save({**before, 'created': time.time()+60})
+        self.assertEqual(self.manager.extension_options(identity)['checkpoints'], [])
+        self.manager.save({**before, 'status': 'running'})
+        with self.assertRaises(Conflict):
+            self.manager.extend(identity, [chosen])
+        self.manager.save({**before, 'kind': 'training_preview'})
+        with self.assertRaises(ValueError):
+            self.manager.extend(identity, [chosen])
+
     def test_filter_requires_create_matching_family_and_connected_targets(self):
         self.assertIsNotNone(supported_profile(profile(), 'krea2'))
         self.assertIsNone(supported_profile(profile(), 'qwen21'))
@@ -189,7 +347,8 @@ class ComparisonCase(unittest.TestCase):
         self.assertEqual((inputs['resolution_width'], inputs['resolution_height']), (1024, 1536))
 
     def test_validation_and_training_exclusion_release_reservation(self):
-        for key, val in [('seeds', [-1]), ('seeds', [True]), ('strength', float('nan')),
+        for key, val in [('prompts', []), ('prompts', ['a', ' ']), ('prompts', 'invalid'), ('prompts', ['x']*4),
+                         ('seeds', [-1]), ('seeds', [True]), ('strength', float('nan')),
                          ('checkpoints', ['../outside.safetensors']), ('width', 513), ('seeds', list(range(129)))]:
             with self.subTest(key=key, val=val), patch.object(self.manager, 'catalog', return_value=self.catalog):
                 invalid = {**self.value, key: val}

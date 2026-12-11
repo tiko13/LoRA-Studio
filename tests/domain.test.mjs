@@ -42,7 +42,7 @@ import {objectControls} from '../web/object-preparation.js';
 import {styleSettings,styleSummary} from '../web/style-preparation.js';
 import {conceptSettings,conceptSummary} from '../web/concept-preparation.js';
 import {llmSettings,captureLlm} from '../web/llm-settings.js';
-import {comparisonGrid,comparisonList,selectedCheckpoints} from '../web/comparisons.js';
+import {comparisonGrid,comparisonList,comparisonDraft,selectedCheckpoints} from '../web/comparisons.js';
 import {newProjectAction} from '../web/project-lifecycle.js';
 
 test('Approve all requires captions on every image, including excluded images',()=>{
@@ -105,7 +105,34 @@ test('comparison grid keeps seed rows and checkpoint columns and escapes saved c
   for(const view of [c=>comparisonGrid(c),c=>comparisonList([c])]){
     assert.match(view(data),/data-delete-comparison="a+"\s*>/);
     assert.match(view({...data,status:'running'}),/data-delete-comparison="a+" disabled/);
+    assert.doesNotMatch(view(data),/data-extend-comparison/);
   }
+  for(const view of [c=>comparisonGrid(c,220,true),c=>comparisonList([c],true)]){
+    assert.match(view(data),/data-extend-comparison="a+"/);
+    assert.doesNotMatch(view({...data,status:'running'}),/data-extend-comparison/);
+  }
+});
+
+test('comparison defaults upgrade untouched drafts and preserve edited prompts and seeds',()=>{
+  const options={prompts:['Face close-up','Waist-up','Full body'],prompt:'Old sample'};
+  for(const draft of [{},{prompt:'Old sample',seeds:[42,12345]}]){
+    assert.deepEqual(comparisonDraft(draft,options),{prompts:options.prompts,seeds:[42]});
+  }
+  assert.deepEqual(comparisonDraft({prompt:'Edited',seeds:[15]},options),{prompts:['Edited'],seeds:[15]});
+  const edited={prompts:['','New shot',''],seeds:[101]};
+  assert.deepEqual(comparisonDraft(edited,options),edited);
+});
+
+test('comparison grid distinguishes prompts with identical seeds',()=>{
+  const prompts=['Face <close-up>','Waist-up portrait','Full body'];
+  const data={id:'a',created:0,status:'complete',workflow_name:'Synthetic',columns:[{label:'Step 25'}],
+    settings:{models:{},strength:1,prompts,seeds:[42,43]},cells:prompts.flatMap((_,i)=>[42,43].map(seed=>
+      ({id:`cell-${i}-${seed}`,prompt_index:i,seed,column:0,status:'complete',images:[`${i}-${seed}.png`]})))};
+  const html=comparisonGrid(data);
+  assert.equal((html.match(/scope="row"/g)||[]).length,6);
+  for(const cell of data.cells)assert.equal(html.split(`data-cell="${cell.id}"`).length,2);
+  assert.match(html,/Face &lt;close-up&gt;/);
+  assert.match(comparisonList([data]),/3 prompts × 2 seeds/);
 });
 
 test('comparison drafts select new continuation paths and remember deselections',()=>{

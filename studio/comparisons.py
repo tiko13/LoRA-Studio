@@ -9,6 +9,7 @@ import re
 import secrets
 import shutil
 import threading
+import textwrap
 import time
 import urllib.parse
 import urllib.request
@@ -17,6 +18,7 @@ import uuid
 from PIL import Image, ImageDraw, ImageOps
 
 from .integrations import PS, NoRedirect, IntegrationHTTPError, local_url, request
+from .comparison_prompts import comparison_prompts
 from .monitoring import read_json, write_json
 from .project_lifecycle import _check_tree
 from .results import results, run_root, artifact_path, checkpoint_info
@@ -143,7 +145,8 @@ def cell_graph(manifest, cell, checkpoint_id=None):
     prompt['class_type'] = 'KCPP_PromptSlot'
     prompt['inputs'] = {k: v for k, v in old.items() if k in {'slot_name', 'secondary_instructions',
         'aspect_ratio', 'megapixels', 'multiple', 'resolution_width', 'resolution_height'}}
-    prompt['inputs'].update(prompt=cell.get('prompt', config['prompt']), slot_name=old.get('slot_name', 'Comparison'))
+    text = cell['prompt'] if 'prompt' in cell else saved_prompts(config)[cell.get('prompt_index', 0)]
+    prompt['inputs'].update(prompt=text, slot_name=old.get('slot_name', 'Comparison'))
     if config.get('aspect_ratio'):
         # Let Prompt Studio's native selector resolve the size. Old explicit
         # overrides take precedence there, so clear them in the frozen graph.
@@ -175,6 +178,26 @@ def cell_graph(manifest, cell, checkpoint_id=None):
         if node['class_type'].startswith('Empty') and 'batch_size' in node.get('inputs', {}):
             node['inputs']['batch_size'] = 1
     return graph
+
+
+def checkpoint_columns(checkpoints):
+    ordered = sorted(checkpoints, key=lambda c: (c['step'] is None, c['step'] or 0, c['final'], c['path']))
+    return [{**c, 'label': ('Final · ' if c['final'] else '') +
+             (f"Step {c['step']}" if c['step'] is not None else c['name'])} for c in ordered]
+
+
+def saved_prompts(settings):
+    return settings['prompts'] if 'prompts' in settings else [settings['prompt']]
+
+
+def comparison_rows(settings):
+    return [(index, seed) for index in range(len(saved_prompts(settings))) for seed in settings['seeds']]
+
+
+def pending_cells(indices, settings):
+    rows = comparison_rows(settings)
+    return [{'id': uuid.uuid4().hex, 'column': col, 'prompt_index': index, 'seed': seed, 'status': 'pending', 'images': []}
+            for col in indices for index, seed in rows]
 
 
 class ComparisonReservation:
@@ -268,21 +291,27 @@ class Comparisons:
                            if (d := read_json(p)) and d.get('job') == job and
                            (include_previews or d.get('kind') != 'training_preview')], key=lambda d: d['created'], reverse=True)
 
+    @staticmethod
+    def frozen_manifest(root):
+        manifest = read_json(root / 'manifest.json')
+        if not manifest.get('project', {}).get('model'):
+            raise ValueError('This run has no frozen model information. Its checkpoints can still be downloaded.')
+        return manifest
+
     def frozen_project(self, job):
         _, root = run_root(self.service.store, job)
-        project = read_json(root / 'manifest.json').get('project', {})
-        if not project.get('model'):
-            raise ValueError('This run has no frozen model information. Its checkpoints can still be downloaded.')
-        return project
+        return self.frozen_manifest(root)['project']
 
     def catalog(self, job):
-        project = self.frozen_project(job)
-        profiles = self.workflow_catalog(project['model'])
         _, root = run_root(self.service.store, job)
+        manifest = self.frozen_manifest(root)
+        project = manifest['project']
+        profiles = self.workflow_catalog(project['model'])
         process = read_json(root / 'config.json').get('config', {}).get('process', [{}])[0]
         prompts = process.get('sample', {}).get('samples') or process.get('sample', {}).get('prompts') or []
         first = prompts[0] if prompts else ''
         return {'workflows': profiles, 'prompt': first.get('prompt', '') if isinstance(first, dict) else first,
+                'prompts': comparison_prompts(project, manifest.get('images', [])),
                 'trigger': project.get('trigger', ''), 'max_cells': MAX_CELLS}
 
     def workflow_catalog(self, model, *, training=False):
@@ -342,22 +371,21 @@ class Comparisons:
             if not isinstance(selection, list) or not selection or any(not isinstance(c, str) or c not in available for c in selection):
                 raise ValueError('Select at least one complete checkpoint')
             selection = list(dict.fromkeys(selection))
-            seeds = value.get('seeds')
+            seeds = value.get('seeds', [42])
             if not isinstance(seeds, list) or not seeds or any(type(s) is not int or not 0 <= s <= 9007199254740991 for s in seeds):
                 raise ValueError('Enter nonnegative whole-number seeds (up to 9007199254740991)')
             seeds = list(dict.fromkeys(seeds))
             if type(value.get('baseline', False)) is not bool:
                 raise ValueError('Invalid baseline option')
-            if (len(selection) + bool(value.get('baseline'))) * len(seeds) > MAX_CELLS:
+            prompts = value.get('prompts', [value['prompt']] if 'prompt' in value else catalog.get('prompts'))
+            if not isinstance(prompts, list) or not 1 <= len(prompts) <= 3 or any(
+                    not isinstance(p, str) or not p.strip() or len(p) > 16000 for p in prompts):
+                raise ValueError('Enter one to three prompts of up to 16000 characters each')
+            if (len(selection) + bool(value.get('baseline'))) * len(seeds) * len(prompts) > MAX_CELLS:
                 raise ValueError(f'Comparisons support at most {MAX_CELLS} images')
-            prompt = value.get('prompt', '')
-            if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 16000:
-                raise ValueError('Enter a prompt (up to 16000 characters)')
             config = generation_settings(profile, value)
-            config.update(prompt=prompt, seeds=seeds, baseline=bool(value.get('baseline')))
-            selection.sort(key=lambda p: (available[p]['step'] is None, available[p]['step'] or 0, available[p]['final']))
-            columns = [{**available[p], 'label': ('Final · ' if available[p]['final'] else '') +
-                        (f"Step {available[p]['step']}" if available[p]['step'] is not None else available[p]['name'])} for p in selection]
+            config.update(prompts=prompts, seeds=seeds, baseline=bool(value.get('baseline')))
+            columns = checkpoint_columns(available[p] for p in selection)
             if config['baseline']:
                 columns.insert(0, {'label': 'Without trained LoRA', 'baseline': True})
             identity = uuid.uuid4().hex
@@ -368,8 +396,7 @@ class Comparisons:
             data = {'id': identity, 'job': job, 'created': time.time(), 'status': 'preparing', 'error': '',
                     'workflow_name': profile['name'], 'profile': profile, 'settings': config,
                     'endpoint': self.service.settings()['prompt_studio_url'], 'columns': columns,
-                    'cells': [{'id': uuid.uuid4().hex, 'column': col, 'seed': seed, 'status': 'pending', 'images': []}
-                              for col in range(len(columns)) for seed in seeds]}
+                    'cells': pending_cells(range(len(columns)), config)}
             with self.lock:
                 self.save(data)
             self.launch(identity, prepare=True)
@@ -378,9 +405,74 @@ class Comparisons:
             self.service.job_lock.release()
             raise
 
-    def launch(self, identity, prepare=False):
+    def extension_candidates(self, data):
+        if data.get('kind') == 'training_preview':
+            raise ValueError('Choose a saved checkpoint comparison')
+        inventory = results(self.service.store, data['job'])
+        continuations = inventory['job'].get('continuations', [])
+        used = {c.get('path') for c in data['columns']}
+        since = data.get('extension_since', data['created'])
+        candidates = []
+        for checkpoint in inventory['checkpoints']:
+            path = checkpoint['path']
+            match = re.match(r'^output/continuation-([1-9]\d*)/', path)
+            if not checkpoint['ready'] or path in used or not match or int(match[1]) > len(continuations):
+                continue
+            attempt = continuations[int(match[1]) - 1]
+            # Each continuation starts with a numbered copy of the preceding final weights.
+            if checkpoint['step'] is not None and checkpoint['step'] <= attempt['from_step']:
+                continue
+            if max(attempt['created'], checkpoint['modified']) >= since:
+                candidates.append(checkpoint)
+        return checkpoint_columns(candidates)
+
+    def extension_options(self, identity):
+        data = self.load(identity)
+        columns = self.extension_candidates(data)
+        return {'checkpoints': [{k: c[k] for k in ('path', 'name', 'label')} for c in columns],
+                'seeds': data['settings']['seeds'], 'rows': len(comparison_rows(data['settings'])),
+                'cells': len(data['cells']), 'max_cells': MAX_CELLS}
+
+    def extend(self, identity, selection):
+        with self.lock:
+            data = self.load(identity)
+            if data['status'] in {'running', 'preparing', 'stopping', 'deleting'}:
+                raise Conflict('Wait for the current comparison operation to finish.')
+            if any(c['status'] in {'submitting', 'queued'} for c in data['cells']):
+                raise Conflict('Resolve the interrupted submission before extending this comparison.')
+            self.reserve()
+            try:
+                available = {c['path']: c for c in self.extension_candidates(data)}
+                if not isinstance(selection, list) or not selection or any(
+                        not isinstance(p, str) or p not in available for p in selection):
+                    raise ValueError('Select available new checkpoints. Reopen Extend comparison to refresh the list.')
+                chosen = set(selection)
+                settings = data['settings']
+                if len(data['cells']) + len(chosen) * len(comparison_rows(settings)) > MAX_CELLS:
+                    raise ValueError(f'Comparisons support at most {MAX_CELLS} images')
+                first = len(data['columns'])
+                extended = {**data, 'status': 'preparing', 'error': '',
+                            'columns': data['columns'] + [c for path, c in available.items() if path in chosen],
+                            'cells': data['cells'] + pending_cells(range(first, first + len(chosen)), settings)}
+                self.save(extended)
+                try:
+                    self.launch(identity, prepare=True, first_column=first)
+                except Exception:
+                    self.save(data)
+                    raise
+                return self.public(extended)
+            except Exception:
+                self.service.job_lock.release()
+                raise
+
+    def launch(self, identity, prepare=False, *, first_column=0):
         self.active.add(identity)
-        threading.Thread(target=self.worker, args=(identity, prepare), daemon=True).start()
+        try:
+            threading.Thread(target=self.worker, args=(identity, prepare),
+                             kwargs={'first_column': first_column}, daemon=True).start()
+        except Exception:
+            self.active.discard(identity)
+            raise
 
     def delete(self, identity):
         if self.service.owner_url:
@@ -446,9 +538,10 @@ class Comparisons:
                     root.mkdir()
                     (root / 'weights').mkdir()
                     (root / 'images').mkdir()
+                    data.setdefault('extension_since', data['created'])
                     data.update(id=identity, created=time.time(), status='preparing', error='', source_comparison=source)
-                    data['cells'] = [{'id': uuid.uuid4().hex, 'column': c['column'], 'seed': c['seed'],
-                                      'status': 'pending', 'images': []} for c in data['cells']]
+                    data['cells'] = [{**{k: c[k] for k in ('column', 'seed', 'prompt_index', 'prompt') if k in c},
+                                      'id': uuid.uuid4().hex, 'status': 'pending', 'images': []} for c in data['cells']]
                     self.save(data)
                     self.launch(identity, prepare=True)
                     return self.public(data)
@@ -476,10 +569,10 @@ class Comparisons:
                 raise
             return self.public(data)
 
-    def freeze(self, data):
+    def freeze(self, data, first_column=0):
         _, run = run_root(self.service.store, data['job'])
         root = self.directory(data['id'])
-        for column in data['columns']:
+        for column in data['columns'][first_column:]:
             if column.get('baseline'):
                 continue
             if column.get('digest'):
@@ -581,12 +674,12 @@ class Comparisons:
             self.stopped.wait(2)
         raise RuntimeError('Studio stopped. Resume to retrieve the queued result.')
 
-    def worker(self, identity, prepare, *, release_lock=True):
+    def worker(self, identity, prepare, *, release_lock=True, first_column=0):
         reservation = None
         try:
             data = self.load(identity)
             if prepare:
-                self.freeze(data)
+                self.freeze(data, first_column)
             with self.lock:
                 data = self.load(identity)
                 if data['status'] != 'stopping':
@@ -608,6 +701,8 @@ class Comparisons:
             reservation = ComparisonReservation(data['endpoint'], identity, stopping)
             ready = reservation.begin()
             for cell in data['cells']:
+                if cell['column'] < first_column:
+                    continue
                 if not ready or stopping():
                     break
                 reservation.check()
@@ -662,8 +757,14 @@ class Comparisons:
                                        {'token': reservation.token}, timeout=120)
                     if unloaded.get('unloaded') is not True:
                         raise RuntimeError('Prompt Studio did not confirm model unload; training remains stopped.')
-                data['status'] = ('complete' if all(c['status'] == 'complete' for c in data['cells']) else
-                                  'stopped' if data['status'] == 'stopping' else 'failed')
+                statuses = {c['status'] for c in data['cells']}
+                # An extension can finish while older, deliberately stopped tiles are still pending.
+                if statuses == {'complete'}:
+                    data['status'] = 'complete'
+                elif data['status'] == 'stopping' or (first_column and statuses <= {'complete', 'pending'}):
+                    data['status'] = 'stopped'
+                else:
+                    data['status'] = 'failed'
                 self.save(data)
         except Exception as exc:
             with self.lock:
@@ -690,16 +791,21 @@ class Comparisons:
         with self.lock:
             data = self.load(identity)
         width, height = 256, 300
-        seeds, columns = data['settings']['seeds'], data['columns']
+        rows, columns = comparison_rows(data['settings']), data['columns']
+        prompts = saved_prompts(data['settings'])
         # Bounded preview tiles keep the export predictable even for large comparisons.
-        canvas = Image.new('RGB', (100 + width * len(columns), 60 + height * len(seeds)), '#19171f')
+        canvas = Image.new('RGB', (100 + width * len(columns), 60 + height * len(rows)), '#19171f')
         draw = ImageDraw.Draw(canvas)
         for col, column in enumerate(columns):
             draw.text((110 + col * width, 20), column['label'], fill='white')
-        for row, seed in enumerate(seeds):
-            draw.text((8, 75 + row * height), f'Seed\n{seed}', fill='white')
+        for row, (index, seed) in enumerate(rows):
+            label = ''
+            if len(prompts) > 1:
+                excerpt = textwrap.fill(' '.join(prompts[index].split()), width=13, max_lines=5, placeholder='...')
+                label = f'Prompt {index + 1}\n{excerpt}\n\n'
+            draw.text((8, 75 + row * height), label + f'Seed\n{seed}', fill='white')
             for col in range(len(columns)):
-                cell = next(c for c in data['cells'] if c['column'] == col and c['seed'] == seed)
+                cell = next(c for c in data['cells'] if c['column'] == col and c['seed'] == seed and c.get('prompt_index', 0) == index)
                 x, y = 100 + col * width, 60 + row * height
                 if cell['images']:
                     with Image.open(self.image(identity, cell['images'][0])) as img:
