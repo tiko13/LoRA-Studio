@@ -145,7 +145,7 @@ class Setup:
         bridge = None
         if settings['integration'] != 'standalone':
             try:
-                candidate = PromptStudio(settings['prompt_studio_url'])
+                candidate = PromptStudio(settings['prompt_studio_url'], settings.get('llm_thinking_mode', ''))
                 connection = candidate.connection()
                 bridge = candidate
             except (ValueError, RuntimeError, KeyError):
@@ -225,6 +225,8 @@ class Setup:
 
     def start(self):
         with self.lock:
+            if self.service.job_lock.locked():
+                raise Conflict('Wait for active Studio work or AI Toolkit maintenance to finish.')
             if self.service.owner_url:
                 raise ValueError('Run setup in the main Studio server.')
             previous = self.state.get('install', {})

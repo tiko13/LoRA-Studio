@@ -8,6 +8,7 @@ import uuid
 
 from .vendor.promptstudio import providers as native, runtime as template
 from .vendor.promptstudio.llm_coordinator import SHARED_COORDINATOR, endpoint_identity
+from .preparation_progress import begin_request, finish_response
 
 PROVIDERS = {'llamacpp', 'ollama', 'koboldcpp', 'openai'}
 DEFAULTS = {
@@ -16,6 +17,7 @@ DEFAULTS = {
     'llamacpp_url': 'http://127.0.0.1:8080', 'llamacpp_model': '',
     'llamacpp_executable': '', 'llamacpp_config_profile': '', 'llamacpp_autostart': False,
     'keep_models_loaded': False, 'llm_profiles': {}, 'llm_profile_library': {}, 'llm_profile_selection': {},
+    'llm_thinking_mode': '',
 }
 _BACKENDS = {}
 _LOCK = threading.RLock()
@@ -29,6 +31,8 @@ def configured(settings):
 
 def validate(settings):
     from .integrations import local_url
+    if settings['llm_thinking_mode'] not in ('', *template.LLAMACPP_THINKING_MODES):
+        raise ValueError('Choose a supported Thinking mode')
     if settings['llm_provider'] not in PROVIDERS:
         raise ValueError('Choose Llama.cpp, Ollama or KoboldCpp')
     for key in ('kobold_url', 'ollama_url', 'llamacpp_url'):
@@ -74,6 +78,16 @@ def backend(settings):
         return _BACKENDS[key]
 
 
+def thinking_options(profile):
+    return {'modes': template._llamacpp_profile_mode_options(profile), 'default': profile['thinking_mode']}
+
+
+def selected_thinking(profile, requested):
+    if requested and requested not in thinking_options(profile)['modes']:
+        raise ValueError('The saved Thinking mode is not supported by the current profile. Open Backend settings and choose a supported mode or Use profile default.')
+    return requested or profile['thinking_mode']
+
+
 class Backend:
     def __init__(self, root):
         self.root = root
@@ -111,6 +125,11 @@ class Backend:
             launcher = self.runtime._load_llamacpp_launcher_config(settings)
             return {**settings, 'llamacpp_url': launcher['url'], 'llamacpp_model': Path(launcher['model']).name}
         return settings
+
+    def thinking_profile(self, settings):
+        if settings['llm_provider'] == 'llamacpp' and settings.get('llamacpp_config_profile'):
+            return self.runtime._llamacpp_config_llm_profile(settings['llamacpp_config_profile'])
+        return settings.get('llm_profiles', {}).get(settings['llm_provider']) or template.LLAMACPP_LLM_PROFILE_DEFAULTS
 
     def inspect(self, settings):
         settings = self.effective(settings)
@@ -189,6 +208,7 @@ class Backend:
             self.used[self.identity(settings)] = {**copy.deepcopy(settings), '_managed_by_studio': True}
 
     def generate(self, settings, instruction, data, mime, *, temperature, max_tokens, system=None):
+        delta_hook = begin_request()
         settings = dict(self.effective(settings))
         provider = settings['llm_provider']
         def run():
@@ -207,7 +227,10 @@ class Backend:
                 **template.LLAMACPP_LLM_PROFILE_DEFAULTS, 'max_response_tokens': 0,
                 'temperature': temperature, 'request_timeout': 300})
             if provider == 'llamacpp' and settings.get('llamacpp_config_profile'):
-                profile = self.runtime._llamacpp_configured_generation_data(settings)
+                mode = selected_thinking(self.thinking_profile(settings), settings.get('llm_thinking_mode'))
+                profile = self.runtime._llamacpp_configured_generation_data({**settings, 'thinking_mode': mode})
+            else:
+                profile['thinking_mode'] = selected_thinking(profile, settings.get('llm_thinking_mode'))
             thinking = native._reasoning_effort(profile['thinking_mode']) != 'none'
             common = {k: profile[k] for k in ('top_p','top_k','min_p','rep_pen','rep_pen_range','sampler_seed','thinking_mode','stop_sequence','request_timeout','presence_penalty')}
             if thinking:
@@ -232,12 +255,12 @@ class Backend:
                 messages.append({'role':'user','content':content})
                 if provider == 'llamacpp':
                     response = native._generate_llamacpp(**common, llamacpp_url=settings['llamacpp_url'], llamacpp_model=settings['llamacpp_model'],
-                        messages_override=messages, reasoning_budget_tokens=profile.get('llamacpp_reasoning_budget_tokens',0))
+                        messages_override=messages, reasoning_budget_tokens=profile.get('llamacpp_reasoning_budget_tokens',0), delta_hook=delta_hook)
                 else:
                     response = native._generate_kcpp(**common, kobold_url=settings['kobold_url'], messages_override=messages)
             if getattr(response, 'warning', ''):
                 raise ValueError('The provider returned an incomplete response; no caption was saved. Adjust its response limit.')
-            return native._strip_response(str(response))
+            return finish_response(native._strip_response(str(response)))
         return self.serial(settings, run)
 
     def release(self, settings):

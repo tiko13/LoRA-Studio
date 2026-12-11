@@ -15,11 +15,13 @@ from contextlib import nullcontext
 from .domain import caption_instruction, intent, intent_digest, parse_caption, bounded_text
 from .integrations import PromptStudio, local_url, standalone_caption, request
 from .store import Store, Conflict
+from .preparation_progress import PreparationProgress, stage, update_images
 from .trainer import backend_status, export_run, preflight
 from .processes import running, terminate_tree
-from .preparation import metadata, plan, decorate, normalize_options, normalize_coverage, png_bytes
+from .preparation import metadata, plan, decorate, normalize_options, normalize_coverage, png_bytes, render
 from .captioners import CAPTION_SOURCES, raw_caption_instruction, captioner_status, joy_files, joy_image, joy_runtime
-from .caption_processing import format_observations, caption_text_current
+from .caption_processing import format_observations, caption_text_current, reviewed_caption_current
+from .dataset_status import dataset_status, needs_caption_preparation
 from .verification import normalize_checks, instruction as verification_instruction, parse_verification, evidence_digest, verification_state
 from . import sample_prompts
 from . import object_preparation as objects
@@ -39,10 +41,12 @@ class Service:
         self.owner_url = local_url(owner_url) if owner_url else None
         self._monitor = None
         self._setup = None
+        self._toolkit_updates = None
         self.lock = threading.RLock()
         self.job_lock = threading.Lock()
         self.cancel = {}
         self.processes = {}
+        self.preparation_progress = PreparationProgress(self.store.root, purge=not owner_url)
         self.reconnected = set()
         self.metadata_cache = {}
         for job in self.store.items("jobs"):
@@ -72,6 +76,13 @@ class Service:
             data['llm_provider'] = 'openai'
         return data
     @property
+    def toolkit_updates(self):
+        with self.lock:
+            if self._toolkit_updates is None:
+                from .toolkit_updates import ToolkitUpdates
+                self._toolkit_updates = ToolkitUpdates(self)
+            return self._toolkit_updates
+    @property
     def setup(self):
         with self.lock:
             if self._setup is None:
@@ -96,12 +107,16 @@ class Service:
             preset = next((p for p in self.store.presets() if p['id'] == value.get('preset')), None)
             if not preset or preset['model'] != project['model']:
                 raise ValueError('Choose a preset for this model')
-            project.update(revision=value.get('revision'), training={**project['training'], **preset['training']},
+            # Older presets predate these overrides and used the backend defaults.
+            training = {**project['training'], 'weight_decay': None, **preset['training']}
+            if project['model'] == 'krea2':
+                training['krea_timestep_type'] = preset['training'].get('krea_timestep_type', 'sigmoid')
+            project.update(revision=value.get('revision'), training=training,
                            training_preset=preset['id'], preparation=preset['preparation'])
             return self.store.save_project(project, pid)
     def preview_suite(self, project, images):
         from .monitoring import read_json
-        if sample_prompts.mode(project) == 'manual':
+        if sample_prompts.mode(project) != 'automatic':
             return sample_prompts.effective(project, images)
         path = self.store.root / 'sample-prompts' / (project['id'] + '.json')
         cached = read_json(path)
@@ -112,7 +127,7 @@ class Service:
     def resolve_preview_suite(self, project, images, settings, *, force=False):
         from .monitoring import read_json, write_json
         current = self.preview_suite(project, images)
-        if sample_prompts.mode(project) == 'manual' or (not force and not current.get('needs_generation')):
+        if sample_prompts.mode(project) != 'automatic' or (not force and not current.get('needs_generation')):
             return current
         result = sample_prompts.generate(project, images, settings)
         with self.lock:
@@ -150,6 +165,20 @@ class Service:
             if result.get('deleted') == settings['llamacpp_config_profile']:
                 self._save_settings({'llamacpp_config_profile': '', 'llamacpp_autostart': False})
             return result
+    def llm_thinking_options(self, value):
+        settings = {**self.settings(), **{k: v for k, v in value.items() if k in DEFAULT_SETTINGS}}
+        llm.validate(settings)
+        if settings['integration'] != 'standalone':
+            bridge = PromptStudio(settings['prompt_studio_url'], '')
+            bridge.connection()
+            result = llm.thinking_options(bridge.thinking_profile)
+            result['source'] = 'Active Prompt Studio profile'
+            if len(result['modes']) == 1:
+                result['note'] = 'Only modes exposed by the active Prompt Studio profile are listed.'
+            return result
+        if settings['llm_provider'] == 'openai':
+            return {'modes': [], 'default': '', 'note': 'This existing OpenAI-compatible connection does not expose Thinking modes.'}
+        return llm.thinking_options(llm.backend(settings).thinking_profile(settings))
     def llm_process(self, action):
         settings = self.settings()
         if settings['integration'] != 'standalone':
@@ -165,6 +194,8 @@ class Service:
         finally:
             self.job_lock.release()
     def _save_settings(self, value):
+        if self._toolkit_updates is not None and any(k in value and value[k] != self.settings()[k] for k in ('toolkit_path', 'toolkit_python')):
+            self._toolkit_updates.assert_idle()
         revision = self.settings()['settings_revision']
         if 'settings_revision' in value and value['settings_revision'] != revision:
             raise Conflict('Settings changed in another window. Reopen setup or Settings to load the latest values; your current form is preserved.')
@@ -271,6 +302,30 @@ class Service:
                 item['visual_review'] = verification_state(project, item)
         return images
 
+    def thumbnail(self, image_id):
+        item = self.store.item('images', image_id)
+        item.update(self.image_info(item))
+        geometry = plan(self.store.project(item['project']), item)
+        source = self.image_path(item)
+        unchanged = (not geometry.get('source_region') and not geometry.get('hide_mask') and
+                     geometry['resize_width'] == geometry['width'] and
+                     geometry['resize_height'] == geometry['height'])
+        if unchanged:
+            return source
+        # Keep derived pixels with their project's owned images, keyed by preparation.
+        target = source.parent / '.thumbs' / (geometry['digest'] + '.png')
+        if not target.is_file():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            image = render(source, geometry)
+            image.thumbnail((512, 512))
+            temporary = target.with_name(uuid.uuid4().hex + '.tmp')
+            try:
+                image.save(temporary, format='PNG')
+                os.replace(temporary, target)
+            finally:
+                temporary.unlink(missing_ok=True)
+        return target
+
     def preview(self, image_id, options=None, object_target=None):
         item = self.store.item("images", image_id)
         item.update(self.image_info(item))
@@ -300,7 +355,7 @@ class Service:
             if images and settings['integration'] != 'standalone':
                 for attempt in range(2):
                     try:
-                        bridge = PromptStudio(settings['prompt_studio_url']); connection = bridge.connection()
+                        bridge = PromptStudio(settings['prompt_studio_url'], settings.get('llm_thinking_mode', '')); connection = bridge.connection()
                         capability = request(bridge.url + '/promptstudio/prompt-studio/vision-capability', connection)
                         if not capability.get('available'):
                             raise ValueError('Select a vision-capable connected model to locate objects, or draw rectangles manually.')
@@ -317,6 +372,7 @@ class Service:
             for image in images:
                 if stop.is_set():
                     return
+                stage('Locating training objects', image, original=True)
                 data = objects.image_bytes(self.image_path(image))
                 prompt = objects.instruction(project, image)
                 raw = bridge.caption(prompt, data, 'object.png', connection, temperature=0, max_tokens=1000) if bridge else standalone_caption(settings, prompt, data, 'image/png', temperature=0, max_tokens=1000)
@@ -330,6 +386,7 @@ class Service:
                     current.setdefault('object_history', []).append({'detection': current.get('object_detection'), 'target': current.get('object_target'), 'at': time.time()})
                     current.update(object_detection=found, revision=current['revision'] + 1)
                     self.store.put_item('images', current)
+                    update_images([current])
                 job['completed'] += 1
                 self.store.put_item('jobs', job)
             unresolved = sum(i['included'] and objects.selection(project, i)['status'] != 'ready' for i in self.dataset(pid))
@@ -394,6 +451,31 @@ class Service:
                     if process.poll() is None:
                         terminate_tree(process)
         return self.new_job(pid, "detect", work)
+    def _approve_caption(self, project, item):
+        if not item['caption'].strip() or (project['trigger'] and project['trigger'].casefold() not in item['caption'].casefold()):
+            raise ValueError('A reviewed caption must include the trigger and visible content')
+        item['intent_digest'] = intent_digest(project)
+        item['reviewed'] = True
+        if 'width' not in item:
+            item.update(metadata(self.image_path(item)))
+        item['caption_preparation_digest'] = plan(project, item)['digest']
+
+    def approve_all(self, pid, value):
+        with self.lock, self.store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            project = self.store.project(pid)
+            self.store._assert_editable(project)
+            images = [json.loads(row[0]) for row in db.execute('SELECT data FROM images WHERE project=?', (pid,))]
+            if value.get('revision') != project['revision'] or value.get('images') != {i['id']: i['revision'] for i in images}:
+                raise Conflict('The dataset changed. Refresh and review the latest captions before approving all.')
+            if not images or any(not i.get('caption', '').strip() for i in images):
+                raise ValueError('Every image needs a caption before you can approve all.')
+            for item in images:
+                self._approve_caption(project, item)
+                item['revision'] += 1
+                db.execute('UPDATE images SET data=? WHERE id=?', (json.dumps(item), item['id']))
+        return {'approved': len(images)}
+
     def update_image(self, image_id, patch):
         with self.lock:
             item = self.store.item("images", image_id)
@@ -447,14 +529,7 @@ class Service:
                     item["reviewed"] = False
                     item.pop("intent_digest", None)
             if patch.get("reviewed"):
-                project = self.store.project(item["project"])
-                if not item["caption"] or (project["trigger"] and project["trigger"].casefold() not in item["caption"].casefold()):
-                    raise ValueError("A reviewed caption must include the trigger and visible content")
-                item["intent_digest"] = intent_digest(project)
-                item["reviewed"] = True
-                if "width" not in item:
-                    item.update(metadata(self.image_path(item)))
-                item["caption_preparation_digest"] = plan(project, item)["digest"]
+                self._approve_caption(self.store.project(item['project']), item)
             if "accept_advisories" in patch:
                 if not isinstance(patch["accept_advisories"], bool):
                     raise ValueError("Override must be true or false")
@@ -474,6 +549,9 @@ class Service:
             self.store.put_item("images", item)
             return item
     def new_job(self, pid, kind, callback):
+        if getattr(self, 'comparisons', None) and self.comparisons.active:
+            raise Conflict('Wait for active comparisons or workflow previews to finish.')
+        self.toolkit_updates.assert_idle()
         self.store.assert_editable(pid)
         if any(j['status'] in {'running', 'queued', 'stopping'} for j in self.store.items('jobs')):
             raise Conflict('Another job is active. Wait for it to finish or pause it.')
@@ -494,7 +572,12 @@ class Service:
             try:
                 job["status"] = "running"
                 self.store.put_item("jobs", job)
-                callback(job, event)
+                with self.preparation_progress.track(job['id'], self.dataset(pid)):
+                    stage('Starting preparation')
+                    try:
+                        callback(job, event)
+                    finally:
+                        update_images(self.dataset(pid))
                 job["status"] = "cancelled" if event.is_set() else "complete"
             except Exception as exc:
                 job.update(status="cancelled" if event.is_set() else "failed", error=str(exc))
@@ -523,6 +606,8 @@ class Service:
                    project['kind'] == 'object' and i.get('object_caption_version') != 1 or
                    project['kind'] in {'style', 'concept'} and not caption_text_current(project, i) or
                    i.get('caption_source') in {'joycaption', 'custom'} and i.get('observation_kind', 'character') != project['kind'])]
+        if not reuse_observations or only_outdated:
+            images = [i for i in images if not reviewed_caption_current(project, i)]
         if reuse_observations:
             images = [i for i in images if i.get("observations") and (i.get("caption_source") in {"joycaption", "custom"} or project["kind"] in {"style", "concept"} and i.get("observation_kind") == project["kind"])]
             if any(i.get('observation_kind', 'character') != project['kind'] for i in images):
@@ -542,7 +627,7 @@ class Service:
             bridge, connection = None, None
             if settings["integration"] != "standalone":
                 try:
-                    bridge = PromptStudio(settings["prompt_studio_url"])
+                    bridge = PromptStudio(settings["prompt_studio_url"], settings.get("llm_thinking_mode", ""))
                     connection = bridge.connection()
                     if source == "connected" and not reuse_observations:
                         capability = request(bridge.url + "/promptstudio/prompt-studio/vision-capability", connection)
@@ -569,7 +654,7 @@ class Service:
                 folder.mkdir(parents=True, exist_ok=True)
                 if source == "joycaption" and settings["integration"] != "standalone":
                     try:
-                        PromptStudio(settings["prompt_studio_url"]).free_generation_memory("captioning")
+                        PromptStudio(settings["prompt_studio_url"], settings.get("llm_thinking_mode", "")).free_generation_memory("captioning")
                     except RuntimeError:
                         if settings["integration"] == "promptstudio":
                             raise
@@ -592,6 +677,7 @@ class Service:
                             except RuntimeError:
                                 if settings["integration"] == "promptstudio":
                                     raise
+                        stage("Reading image observations", image)
                         data = png_bytes(self.image_path(image), image["plan"])
                         raw = standalone_caption(endpoint, raw_caption_instruction(project) + objects.caption_context(project, image), joy_image(data) if source == "joycaption" else data,
                                                  "image/png", temperature=0, max_tokens=900, system="You are a helpful image captioner.")
@@ -599,6 +685,7 @@ class Service:
                         if not raw.strip():
                             raise ValueError("The caption model returned no observations. No caption was replaced.")
                         raw_observations[image["id"]] = raw
+                        update_images([{**image, 'observations': raw, 'caption_source': source}])
                         (folder / (image["id"] + ".json")).write_text(json.dumps({"image": image["id"], "revision": image["revision"],
                             "observations": raw, "source": source, "model": settings["joycaption_model"] if source == "joycaption" else settings["caption_model"]}), encoding="utf-8")
                         job["observed"] += 1
@@ -611,6 +698,7 @@ class Service:
                     break
                 if image.get("preparation_error"):
                     raise ValueError(image["preparation_error"])
+                stage("Preparing caption text" if reuse_observations or source != "connected" else "Reading image and preparing caption", image)
                 instruction = caption_instruction(project) + objects.caption_context(project, image)
                 if source == "connected" and not reuse_observations:
                     data = png_bytes(self.image_path(image), image["plan"])
@@ -628,6 +716,7 @@ class Service:
                                 raise Conflict('The target or image changed during captioning. Retry preparation.')
                             job['messages'].append('Skipped an image changed during captioning; its edits are preserved.')
                             continue
+                        stage("Preparing caption text", image)
                         def refine(prompt):
                             if stop.is_set():
                                 raise InterruptedError('Caption text processing stopped.')
@@ -681,6 +770,7 @@ class Service:
                             "at": time.time(), "source": "before text reprocessing" if reuse_observations else "before vision caption"})
                         current.update(parsed, reviewed=False, revision=current["revision"] + 1)
                         self.store.put_item("images", current)
+                        update_images([current])
                 job["completed"] += 1
                 self.store.put_item("jobs", job)
         if _job is not None:
@@ -719,7 +809,7 @@ class Service:
             bridge,connection=None,None
             if settings['integration']!='standalone':
                 try:
-                    bridge=PromptStudio(settings['prompt_studio_url']);connection=bridge.connection()
+                    bridge=PromptStudio(settings['prompt_studio_url'], settings.get('llm_thinking_mode', ''));connection=bridge.connection()
                     capability=request(bridge.url+'/promptstudio/prompt-studio/vision-capability',connection)
                     if not capability.get('available'):raise ValueError('The connected LLM needs image support for visual checks. Captions remain usable without this optional check.')
                 except RuntimeError:
@@ -729,6 +819,7 @@ class Service:
             self.store.put_item('jobs',job)
             for image in images:
                 if stop.is_set():return
+                stage('Checking visible details', image)
                 data=png_bytes(self.image_path(image),image['plan'])
                 prompt=verification_instruction(image,checks,focus,project)
                 raw=bridge.caption(prompt,data,'prepared.png',connection,temperature=0,max_tokens=2500) if bridge else standalone_caption(settings,prompt,data,'image/png',temperature=0,max_tokens=2500)
@@ -741,8 +832,8 @@ class Service:
 
     def automatic_train(self,pid):
         project=self.store.project(pid)
-        if project.get('training_mode','review')!='automatic':
-            return self.prepare(pid,True)
+        if dataset_status(project,self.dataset(pid))['state']=='ready':
+            return self.prepare(pid,True,automatic=project.get('training_mode')=='automatic')
         return self.automatic_prepare(pid,train=True)
 
     def automatic_prepare(self,pid,*,train=False):
@@ -765,11 +856,7 @@ class Service:
                         raise Conflict('The dataset changed during object selection. Retry preparation after reviewing changes.')
                     if any(i['included'] and objects.selection(project, i)['status'] != 'ready' for i in images):
                         raise ValueError('Some training objects are ambiguous or absent. Review their target selections before preparing; no dataset was exported.')
-            pending=[i for i in images if i['included'] and not i['manual'] and
-                     (not i['caption'] or i.get('intent_digest')!=intent_digest(project) or i.get('preparation_stale') or
-                      project['kind'] == 'object' and i.get('caption_source') == 'connected' and i.get('object_caption_version') != 1 or
-                      project['kind'] in {'style', 'concept'} and i.get('caption_source') == 'connected' and not caption_text_current(project, i) or
-                      i.get('caption_source') in {'joycaption','custom'} and not caption_text_current(project,i))]
+            pending=[i for i in images if needs_caption_preparation(project,i)]
             # Fail configuration/manual-caption errors before spending time on inference.
             check=preflight(project,images,settings,automatic=True,preparing=True)
             if check['errors']:raise ValueError(' '.join(check['errors']))
@@ -781,7 +868,7 @@ class Service:
                       project['kind'] in {'style', 'concept'} and i.get('caption_source') == 'connected' and not caption_text_current(project, i) or
                         i.get('caption_source') in {'joycaption', 'custom'} and i.get('observation_kind', 'character') != project['kind']]
                 if visual:self.caption(pid,_job=(job,stop),_settings=settings)
-                if not stop.is_set() and any(i['included'] and not i['manual'] and i.get('caption_source') in {'joycaption','custom'} and
+                if not stop.is_set() and any(i['included'] and not i['manual'] and not reviewed_caption_current(project, i) and i.get('caption_source') in {'joycaption','custom'} and
                         not caption_text_current(project,i) for i in self.dataset(pid)):
                     self.caption(pid,reuse_observations=True,only_outdated=True,_job=(job,stop),_settings=settings)
                 for i in pending:expected[i['id']]+=1
@@ -791,10 +878,12 @@ class Service:
                 current=self.dataset(pid)
                 if fresh['revision']!=project['revision'] or {i['id']:i['revision'] for i in current}!=expected:
                     raise Conflict('The project or dataset changed during preparation. Captions are preserved; click Train again to use the updated dataset.')
+                stage('Freezing dataset')
                 job.update(phase='Freezing dataset',completed=0,total=0)
                 self.store.put_item('jobs',job)
                 # Prepare captures immutable input values before releasing the lock.
-                launch=self.prepare(pid,train,_job=(job,stop),_settings=settings,_defer=True,automatic=True)
+                launch=self.prepare(pid,train,_job=(job,stop),_settings=settings,_defer=True,
+                                    automatic=not train or project.get('training_mode')=='automatic')
             launch()
         return self.new_job(pid,'train' if train else 'prepare',work)
 
@@ -811,23 +900,32 @@ class Service:
             if stop.is_set():return
             job['review_policy']='automatic drafts and advisory overrides' if automatic else 'review first'
             job['messages'].extend(check['warnings'])
+            stage('Preparing preview prompts')
             job['phase'] = 'Preparing preview prompts'
             self.store.put_item('jobs', job)
             suite = self.resolve_preview_suite(project, images, settings)
             if stop.is_set():return
+            workflow_preview = None
+            if train and project['training'].get('sample_workflow'):
+                from .workflow_previews import freeze
+                workflow_preview = freeze(self.comparisons, project)
             if train:
                 with self.lock:
                     self.store.lock_preparation(pid, job['id'], expected=project, images=images)
             root = export_run(self.store, {**project, '_preview_suite': suite}, images, job["id"], settings)
+            if workflow_preview:
+                from .monitoring import write_json
+                write_json(root / 'workflow-preview.json', workflow_preview)
             job["bundle"] = True
             job["snapshot"] = {"name": project["name"], "model": project["model"], "steps": project["training"]["steps"]}
             self.store.put_item("jobs", job)
             if not train or stop.is_set():
                 job['phase']='Dataset prepared' if not stop.is_set() else 'Stopped'
                 return
+            stage('Training')
             job['phase']='Training'
             if settings["integration"] != "standalone" and settings["unload_comfy"]:
-                bridge = PromptStudio(settings["prompt_studio_url"])
+                bridge = PromptStudio(settings["prompt_studio_url"], settings.get("llm_thinking_mode", ""))
                 # Auto mode may work without ComfyUI, but a reachable busy instance must block.
                 try:
                     request(bridge.url + "/system_stats", timeout=5)
@@ -836,7 +934,7 @@ class Service:
                         raise
                 else:
                     bridge.free_generation_memory()
-                    job["messages"].append("Requested ComfyUI model unload; the server remains running. Avoid new generations while training.")
+                    job["messages"].append("Requested ComfyUI model unload. During training, use Prompt Studio’s checkpoint pause or queue option when available.")
             self.launch_training(job, stop, root, settings, project)
         if _job is not None:
             return (lambda:work(*_job)) if _defer else work(*_job)
@@ -854,7 +952,7 @@ class Service:
         used_backend = llm._BACKENDS.get(settings.get('_llm_root'))
         if used_backend is not None:
             used_backend.release_used(settings)
-        from .monitoring import control_database, write_json, run_config
+        from .monitoring import control_database, read_json, write_json, run_config
         config_path = root / 'config.json'
         config = run_config(root, job)
         native = Path(settings['toolkit_path']) / 'extensions_built_in/sd_trainer/DiffusionTrainer.py'
@@ -866,6 +964,31 @@ class Service:
             config['config']['process'][0].update(type='diffusion_trainer',
                 sqlite_db_path=str(control_database(root, job['id']).resolve()))
         config_path = attempts / f'{attempt:03d}.json'
+        runner = 'run.py'
+        training = project['training']
+        hook = Path(settings['toolkit_path']) / 'jobs/process/BaseSDTrainProcess.py'
+        if training.get('sample_every', 250) and hook.is_file():
+            import secrets
+            from .workflow_previews import initialize_controls, prepare_launch
+            controls = initialize_controls(root, training)
+            if resume:
+                # An interrupted handoff may belong to a previously selected workflow.
+                previous = read_json(root / 'workflow-preview-request.json')
+                prior = previous.get('profile_revision', 0)
+                if previous.get('status') in {'running', 'failed'} and (
+                        not controls['workflow'] or prior != controls['profile_revision']):
+                    prepare_launch(self.comparisons, root, stop, prior)
+            if controls['workflow']:
+                prepare_launch(self.comparisons, root, stop, controls['profile_revision'])
+            runtime = {'root': str(root.resolve()), 'origin': self.comparisons.origin,
+                       'job': job['id'], 'token': secrets.token_hex(32)}
+            write_json(root / 'workflow-preview-runtime.json', runtime)
+            # A resumed attempt has a new capability; old callbacks cannot claim it.
+            write_json(root / 'workflow-preview-request.json', {})
+            config['config']['process'][0]['train']['disable_sampling'] = False
+            runner = str(Path(__file__).with_name('toolkit_preview_runner.py').resolve())
+        elif training.get('sample_every', 250) and (training.get('sample_workflow') or (root / 'preview-controls.json').exists()):
+            raise ValueError('Live workflow previews require the AI Toolkit BaseSDTrainProcess sampler. Update AI Toolkit before training.')
         write_json(config_path, config)
         environment = dict(os.environ, CUDA_VISIBLE_DEVICES=str(project['training']['gpu']),
                            PYTHONUNBUFFERED='1', SEED=str(project['training']['seed']), AITK_JOB_ID=job['id'])
@@ -875,7 +998,7 @@ class Service:
                 log.write(f'\nSTUDIO_RESUME attempt={attempt} total={config["config"]["process"][0]["train"]["steps"]} at={time.time()}\n')
                 log.flush()
             log_offset = (root / 'training.log').stat().st_size
-            process = subprocess.Popen([settings['toolkit_python'], 'run.py', str(config_path.resolve())],
+            process = subprocess.Popen([settings['toolkit_python'], runner, str(config_path.resolve())],
                 cwd=settings['toolkit_path'], env=environment, stdout=log, stderr=subprocess.STDOUT,
                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0), start_new_session=os.name != 'nt')
             self.processes[job['id']] = process
@@ -918,7 +1041,9 @@ class Service:
             if parsed['saved_step'] != total or checkpoint_info(weights)[0] != total:
                 raise RuntimeError('AI Toolkit exited before saving the continuation target. Inspect the run log.')
 
-    def resume_training(self, job_id, *, additional_checkpoints=None):
+    def resume_training(self, job_id, *, additional_checkpoints=None, generation_endpoint=None):
+        if getattr(self, 'comparisons', None) and self.comparisons.active:
+            raise Conflict('Wait for active comparisons or workflow previews to finish.')
         from .monitoring import write_json, parse_log, resume_checkpoint, run_config
         from .results import checkpoint_info
         extending = additional_checkpoints is not None
@@ -982,14 +1107,27 @@ class Service:
             try:
                 job['status'] = 'running'
                 self.store.put_item('jobs', job)
-                if settings['unload_comfy'] and settings['integration'] != 'standalone':
+                if generation_endpoint:
+                    from .comparisons import ComparisonReservation
+                    endpoint = generation_endpoint
+                    reservation = ComparisonReservation(endpoint, uuid.uuid4().hex, event.is_set)
+                    try:
+                        if not reservation.begin():
+                            raise ValueError('Automatic resume was cancelled')
+                        unloaded = request(endpoint + '/promptstudio/lora-studio/generation/unload',
+                                           {'token': reservation.token}, timeout=120)
+                        if unloaded.get('unloaded') is not True:
+                            raise ValueError('Prompt Studio could not release generation memory')
+                    finally:
+                        reservation.close()
+                elif settings['unload_comfy'] and settings['integration'] != 'standalone':
                     try:
                         request(settings['prompt_studio_url'] + '/system_stats', timeout=5)
                     except RuntimeError:
                         if settings['integration'] == 'promptstudio':
                             raise
                     else:
-                        PromptStudio(settings['prompt_studio_url']).free_generation_memory()
+                        PromptStudio(settings['prompt_studio_url'], settings.get('llm_thinking_mode', '')).free_generation_memory()
                 self.launch_training(job, event, root, settings, project, resume=True)
                 job['status'] = 'cancelled' if event.is_set() else 'complete'
             except Exception as exc:
@@ -1028,6 +1166,8 @@ class Service:
         files = []
         if root.exists():
             for path in root.rglob("*"):
+                if path.name == 'workflow-preview-runtime.json' or 'preview-profiles' in path.relative_to(root).parts:
+                    continue
                 if path.is_file() and path.suffix.lower() in {".safetensors", ".png", ".jpg", ".json", ".log", ".zip", ".pt", ".yaml", ".jsonl"} and "dataset" not in path.relative_to(root).parts:
                     stat = path.stat()
                     files.append({"path": path.relative_to(root).as_posix(), "size": stat.st_size, 'modified': stat.st_mtime})

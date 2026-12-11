@@ -21,6 +21,11 @@ services or changes model paths. Restart ComfyUI after its active jobs finish,
 and restart LoRA Studio to load its new backend. Re-run the installer after a
 Prompt Studio update if that update removed the registration.
 
+The bridge advertises `training_handoff: 1` when Image and Video Generate can
+coordinate with the LoRA trainer. To upgrade an existing bridge and the two
+Generate controls, add `--training-only` to the installer command. Restart both
+services when idle, then refresh open Studio tabs.
+
 The capability endpoint reports protocol version 1. Registration accepts a
 loopback LoRA Studio origin and a one-use, short-lived random token. LoRA Studio
 resolves it to a comparison-owned snapshot; the bridge confines and verifies its
@@ -40,6 +45,13 @@ lease expires after thirty seconds; any already submitted comparison image
 finishes before other work is admitted. No unrelated prompt is interrupted.
 The capability response includes `generation_reservation: 1`; older bridges
 must be updated before generating comparisons.
+
+Training workflow previews additionally require `training_previews: 1`. Re-run
+the installer to update an older bridge, then restart ComfyUI when idle. During a
+training preview the same reservation protects the frozen prompt suite. The
+authenticated `generation/unload` action waits for ComfyUI to release its models
+before LoRA Studio permits the offloaded trainer to restore them. This action
+does not interrupt queued work or stop ComfyUI.
 
 Create workflow filtering requires a matching explicit LoRA family descriptor,
 connected Prompt Studio prompt/seed controls, and configured image output nodes.

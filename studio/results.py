@@ -102,7 +102,8 @@ def results(store, job_id):
     return {'job': job, 'total_steps': total, 'output_available': (root / 'output').is_dir() and
             (root / 'output').resolve().is_relative_to(root), 'checkpoints': checkpoints,
             'other_previews': [p for p in previews if p['path'] not in matched],
-            'sampling_disabled': process.get('train', {}).get('disable_sampling', False)}
+            'sampling_disabled': process.get('train', {}).get('disable_sampling', False) and
+                                 not (root / 'preview-controls.json').exists()}
 
 
 def open_location(store, job_id, name=None):

@@ -273,7 +273,9 @@ class TrainingMonitor:
                 display_status = job['status']
             files = self.service.run_files(job_id)
             checkpoints = [f for f in files if f['path'].endswith('.safetensors') and f['path'].startswith('output/')]
-            samples = [f for f in files if f['path'].startswith('output/') and f['path'].lower().endswith(('.jpg', '.png'))]
+            samples = [f for f in files if f['path'].startswith('output/') and
+                       not any(p.startswith('.') for p in Path(f['path']).parts) and
+                       f['path'].lower().endswith(('.jpg', '.png', '.jpeg', '.webp'))]
             history = []
             hp = root / 'hardware.jsonl'
             if hp.exists():
@@ -301,19 +303,32 @@ class TrainingMonitor:
                 resumable, resume_error = True, None
             except ValueError as exc:
                 resumable, resume_error = False, str(exc)
+            preview_phase = ''
+            preview_controls = read_json(root / 'preview-controls.json')
+            can_sample = (preview_controls['toolkit'] or preview_controls['workflow']) if preview_controls else not process.get('train', {}).get('disable_sampling', False)
+            preview_request = read_json(root / 'workflow-preview-request.json')
+            comparisons = getattr(self.service, 'comparisons', None)
+            if active and preview_request.get('status') == 'running' and comparisons:
+                try:
+                    preview = comparisons.load(preview_request['comparison'])
+                    done = sum(cell['status'] == 'complete' for cell in preview['cells'])
+                    preview_phase = f"Prompt Studio previews · {done}/{len(preview['cells'])}"
+                except (KeyError, ValueError):
+                    preview_phase = 'Preparing Prompt Studio previews'
             return {'job': job, 'status': display_status, 'total': total, 'step': step,
                     'progress': min(100, 100 * step / total) if total else 0,
                     'eta_seconds': max(0, total - step) * speed if active and speed else None,
                     'wall_seconds': max(0, job.get('finished', time.time()) - job['created']),
-                    'latest': last, **parsed, 'phase': (native.get('info') or parsed['phase']) if config else job.get('phase', 'Preparing dataset'), 'native_status': native,
+                    'latest': last, **parsed, 'phase': preview_phase or ((native.get('info') or parsed['phase']) if config else job.get('phase', 'Preparing dataset')), 'native_status': native,
                     'hardware': self.hardware, 'hardware_history': history[-5000:],
                     'config': config, 'dataset': dataset, 'gpu_index': manifest.get('project', {}).get('training', {}).get('gpu', 0), 'backend_commit': manifest.get('backend_commit'),
-                    'checkpoints': checkpoints, 'samples': samples, 'files': files,
+                    'checkpoints': checkpoints, 'samples': samples, 'files': files, 'preview_controls': preview_controls,
+                    'workflow_available': self.service.settings().get('integration') != 'standalone',
                     'control': control, 'capabilities': {'pause': training and controllable, 'cancel': (active or display_status == 'pausing') and controllable,
                         'resume': job['status'] in {'paused', 'cancelled', 'failed', 'interrupted'} and resumable,
                         'extend': job['status'] == 'complete' and resumable and parsed['saved_step'] == total,
                         'save': training and (root / 'toolkit-control.sqlite3').exists(),
-                        'sample': training and (root / 'toolkit-control.sqlite3').exists(),
+                        'sample': training and can_sample and (root / 'toolkit-control.sqlite3').exists(),
                         'native': (root / 'toolkit-control.sqlite3').exists()},
                     'resume_error': resume_error,
                     'resume_note': 'Restores saved weights, optimizer and step. Data-loader order and random state are not guaranteed bit-identical; the backend reapplies configured learning rate.',
@@ -354,9 +369,11 @@ class TrainingMonitor:
             if action == 'pause':
                 if snap['status'] == 'pausing':
                     return {'requested': True}
+                handoff = (value or {}).get('generation_handoff') is True
                 write_json(root / 'monitor-control.json', {'action': 'pause', 'requested': time.time(),
-                           'after_saved_step': snap['saved_step'], 'log_size': (root / 'training.log').stat().st_size if (root / 'training.log').exists() else 0})
-                if snap['capabilities']['native']:
+                           'generation_handoff': handoff, 'after_saved_step': snap['saved_step'],
+                           'log_size': (root / 'training.log').stat().st_size if (root / 'training.log').exists() else 0})
+                if snap['capabilities']['native'] and not handoff:
                     native_flag(root, job_id, 'save_now')
             elif action == 'cancel':
                 root.mkdir(parents=True, exist_ok=True)
@@ -411,6 +428,9 @@ class TrainingMonitor:
                         continue
                     snap = self.snapshot(job['id'])
                     if snap['saved_step'] is None or not snap['checkpoints']:
+                        continue
+                    if control.get('generation_handoff') and (snap['saved_step'] >= snap['total']
+                            or snap['saved_step'] <= (control.get('after_saved_step') or 0)):
                         continue
                     control.update(checkpoint_confirmed=snap['saved_step'], stop_sent=True)
                     write_json(root / 'monitor-control.json', control)

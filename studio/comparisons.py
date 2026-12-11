@@ -18,6 +18,7 @@ from PIL import Image, ImageDraw, ImageOps
 
 from .integrations import PS, NoRedirect, IntegrationHTTPError, local_url, request
 from .monitoring import read_json, write_json
+from .project_lifecycle import _check_tree
 from .results import results, run_root, artifact_path, checkpoint_info
 from .store import Conflict
 
@@ -26,7 +27,12 @@ LORA = 'KCPP_PromptStudioLoraLoader'
 MODEL = 'KCPP_PromptStudioModelLoader'
 SAMPLERS = {'KCPP_PromptStudioSampler', 'KCPP_QwenImage21TurboSampler', 'KCPP_QwenImage21OfficialTurboSampler'}
 FAMILIES = {'krea2': {'krea2'}, 'qwen21': {'qwenimage21', 'qwen21'},
+            'moss_base': {'mossimage', 'mossbase', 'mosssft', 'kromoss'},
+            'moss_sft': {'mossimage', 'mossbase', 'mosssft', 'kromoss'},
             'flux': {'flux', 'flux1', 'flux1dev'}, 'sdxl': {'sdxl'}}
+ASPECT_RATIOS = ('1:1 (Square)', '2:3 (Portrait Photo)', '3:2 (Photo)',
+                 '3:4 (Portrait Standard)', '4:3 (Standard)', '9:16 (Portrait Widescreen)',
+                 '16:9 (Widescreen)', '21:9 (Ultrawide)')
 
 
 def family(value):
@@ -82,6 +88,53 @@ def supported_profile(profile, model):
     return selected
 
 
+def generation_settings(profile, value):
+    strength = value.get('strength', 1)
+    if type(strength) not in (int, float) or not math.isfinite(strength) or not -100 <= strength <= 100:
+        raise ValueError('LoRA strength must be between -100 and 100')
+    loader = str(value.get('loader', profile['comparison_loras'][0]['id']))
+    if loader not in {str(n['id']) for n in profile['comparison_loras']}:
+        raise ValueError('Choose a compatible LoRA loader')
+    models = value.get('models', {})
+    if not isinstance(models, dict):
+        raise ValueError('Invalid model selection')
+    selected_models = {}
+    for node in profile.get('modelNodes', []):
+        selected = models.get(str(node['id']), node.get('modelName'))
+        if selected not in {m['name'] for m in node['choices']}:
+            raise ValueError('Choose an available model for every model selector')
+        selected_models[str(node['id'])] = selected
+    config = {'strength': strength, 'loader': loader, 'models': selected_models, 'workflow': profile['id']}
+    if any(value.get(k) is not None for k in ('aspect_ratio', 'megapixels', 'multiple')):
+        aspect = value.get('aspect_ratio', ASPECT_RATIOS[0])
+        megapixels, multiple = value.get('megapixels', 1), value.get('multiple', 32)
+        if aspect not in ASPECT_RATIOS:
+            raise ValueError('Choose a supported aspect ratio')
+        if type(megapixels) not in (int, float) or not math.isfinite(megapixels) or not .1 <= megapixels <= 16:
+            raise ValueError('Megapixels must be between 0.1 and 16')
+        if type(multiple) is not int or not 8 <= multiple <= 128 or multiple % 4:
+            raise ValueError('Multiple must be between 8 and 128 in steps of 4')
+        if any(value.get(k) is not None for k in ('width', 'height')):
+            raise ValueError('Choose aspect ratio sizing or saved dimensions, not both')
+        config.update(aspect_ratio=aspect, megapixels=megapixels, multiple=multiple)
+    for field, low, high in [('width', 64, 4096), ('height', 64, 4096), ('steps', 1, 200), ('cfg', 0, 100)]:
+        val = value.get(field)
+        if val is not None:
+            if type(val) not in (int, float) or not math.isfinite(val) or not low <= val <= high or (field != 'cfg' and type(val) is not int):
+                raise ValueError(f'Invalid {field}')
+            if field in {'width', 'height'} and val % 32:
+                raise ValueError('Dimensions must be multiples of 32')
+            config[field] = val
+    if bool(config.get('width')) != bool(config.get('height')):
+        raise ValueError('Set both width and height, or leave both at workflow defaults')
+    if (config.get('width') or config.get('aspect_ratio')) and not profile['comparison_resolution']:
+        raise ValueError('This workflow does not expose resolution through its Prompt Studio prompt node')
+    if any(config.get(k) is not None for k in ('steps', 'cfg')) and not any(
+            profile['snapshot']['output'][n]['class_type'] == 'KCPP_PromptStudioSampler' for n in profile['comparison_samplers']):
+        raise ValueError('This workflow uses fixed sampling settings')
+    return config
+
+
 def cell_graph(manifest, cell, checkpoint_id=None):
     profile, config = manifest['profile'], manifest['settings']
     graph = copy.deepcopy(profile['snapshot']['output'])
@@ -90,8 +143,13 @@ def cell_graph(manifest, cell, checkpoint_id=None):
     prompt['class_type'] = 'KCPP_PromptSlot'
     prompt['inputs'] = {k: v for k, v in old.items() if k in {'slot_name', 'secondary_instructions',
         'aspect_ratio', 'megapixels', 'multiple', 'resolution_width', 'resolution_height'}}
-    prompt['inputs'].update(prompt=config['prompt'], slot_name=old.get('slot_name', 'Comparison'))
-    if config.get('width'):
+    prompt['inputs'].update(prompt=cell.get('prompt', config['prompt']), slot_name=old.get('slot_name', 'Comparison'))
+    if config.get('aspect_ratio'):
+        # Let Prompt Studio's native selector resolve the size. Old explicit
+        # overrides take precedence there, so clear them in the frozen graph.
+        prompt['inputs'].update({k: config[k] for k in ('aspect_ratio', 'megapixels', 'multiple')})
+        prompt['inputs'].update(resolution_width=0, resolution_height=0)
+    elif config.get('width'):
         prompt['inputs'].update(resolution_width=config['width'], resolution_height=config['height'])
     for node_id, name in config['models'].items():
         graph[node_id]['inputs']['unet_name'] = name
@@ -204,10 +262,11 @@ class Comparisons:
     def public(data):
         return {k: copy.deepcopy(v) for k, v in data.items() if k not in {'profile', 'endpoint', 'provider'}}
 
-    def list(self, job):
+    def list(self, job, *, include_previews=False):
         with self.lock:
             return sorted([self.public(d) for p in self.root.glob('*/comparison.json')
-                           if (d := read_json(p)) and d.get('job') == job], key=lambda d: d['created'], reverse=True)
+                           if (d := read_json(p)) and d.get('job') == job and
+                           (include_previews or d.get('kind') != 'training_preview')], key=lambda d: d['created'], reverse=True)
 
     def frozen_project(self, job):
         _, root = run_root(self.service.store, job)
@@ -218,22 +277,7 @@ class Comparisons:
 
     def catalog(self, job):
         project = self.frozen_project(job)
-        endpoint = self.service.settings()['prompt_studio_url']
-        try:
-            bridge = request(endpoint + '/promptstudio/lora-studio/capabilities')
-            if bridge.get('version') != 1 or bridge.get('generation_reservation') != 1:
-                raise ValueError('Unsupported comparison bridge')
-            cache = request(endpoint + PS + '/workflows')
-        except Exception as exc:
-            raise ValueError('Requires Prompt Studio with the LoRA Studio comparison bridge. Start or update Prompt Studio and restart ComfyUI, then try again.') from exc
-        profiles = []
-        for entry in cache.get('templates', []):
-            profile = supported_profile(entry, project['model'])
-            if not profile:
-                continue
-            for node in profile.get('modelNodes', []):
-                node['choices'] = request(endpoint + PS + '/models?type=' + urllib.parse.quote(node['modelType'])).get('models', [])
-            profiles.append(profile)
+        profiles = self.workflow_catalog(project['model'])
         _, root = run_root(self.service.store, job)
         process = read_json(root / 'config.json').get('config', {}).get('process', [{}])[0]
         prompts = process.get('sample', {}).get('samples') or process.get('sample', {}).get('prompts') or []
@@ -241,13 +285,50 @@ class Comparisons:
         return {'workflows': profiles, 'prompt': first.get('prompt', '') if isinstance(first, dict) else first,
                 'trigger': project.get('trigger', ''), 'max_cells': MAX_CELLS}
 
+    def workflow_catalog(self, model, *, training=False):
+        endpoint = self.service.settings()['prompt_studio_url']
+        try:
+            bridge = request(endpoint + '/promptstudio/lora-studio/capabilities')
+            if bridge.get('version') != 1 or bridge.get('generation_reservation') != 1:
+                raise ValueError('Unsupported comparison bridge')
+            if training and bridge.get('training_previews') != 1:
+                raise ValueError('Update the LoRA Studio comparison bridge for training previews')
+            cache = request(endpoint + PS + '/workflows')
+        except Exception as exc:
+            raise ValueError('Requires Prompt Studio with the current LoRA Studio comparison bridge. Install/update the bridge and restart ComfyUI, then try again.') from exc
+        profiles = []
+        for entry in cache.get('templates', []):
+            profile = supported_profile(entry, model)
+            if not profile:
+                continue
+            for node in profile.get('modelNodes', []):
+                node['choices'] = request(endpoint + PS + '/models?type=' + urllib.parse.quote(node['modelType'])).get('models', [])
+            profiles.append(profile)
+        return profiles
+
     def reserve(self):
         if self.service.owner_url:
             raise Conflict('Open the main LoRA Studio window to generate comparisons.')
+        if self.active:
+            raise Conflict('Wait for active comparisons or workflow previews to finish.')
         if any(j['status'] in {'running', 'queued', 'stopping', 'interrupted'} for j in self.service.store.items('jobs')):
             raise Conflict('Wait for active work to finish or pause training before generating a comparison.')
         if not self.service.job_lock.acquire(blocking=False):
             raise Conflict('Another job or comparison is active. Wait for it to finish.')
+
+    def preview_idle(self, data):
+        """Unfinished preview records have no replay UI; verify remote drain for deletion."""
+        if data['id'] in self.active:
+            return False
+        if data['status'] not in {'preparing', 'running', 'stopping', 'interrupted'}:
+            return True
+        try:
+            queue = request(data['endpoint'] + '/queue')
+            reservation = request(data['endpoint'] + '/promptstudio/lora-studio/generation')
+        except (ValueError, RuntimeError) as exc:
+            raise Conflict('Reconnect Prompt Studio to verify that interrupted generation has finished before deleting its files.') from exc
+        # Reservation ownership is intentionally opaque. Any remaining work blocks cleanup.
+        return not reservation.get('reserved') and not queue.get('queue_running') and not queue.get('queue_pending')
 
     def start(self, job, value):
         self.reserve()
@@ -272,38 +353,8 @@ class Comparisons:
             prompt = value.get('prompt', '')
             if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 16000:
                 raise ValueError('Enter a prompt (up to 16000 characters)')
-            strength = value.get('strength', 1)
-            if type(strength) not in (int, float) or not math.isfinite(strength) or not -100 <= strength <= 100:
-                raise ValueError('LoRA strength must be between -100 and 100')
-            loader = str(value.get('loader', profile['comparison_loras'][0]['id']))
-            if loader not in {str(n['id']) for n in profile['comparison_loras']}:
-                raise ValueError('Choose a compatible LoRA loader')
-            models = value.get('models', {})
-            if not isinstance(models, dict):
-                raise ValueError('Invalid model selection')
-            selected_models = {}
-            for node in profile.get('modelNodes', []):
-                selected = models.get(str(node['id']), node.get('modelName'))
-                if selected not in {m['name'] for m in node['choices']}:
-                    raise ValueError('Choose an available model for every model selector')
-                selected_models[str(node['id'])] = selected
-            config = {'prompt': prompt, 'strength': strength, 'loader': loader, 'models': selected_models,
-                      'seeds': seeds, 'workflow': profile['id'], 'baseline': bool(value.get('baseline'))}
-            for field, low, high in [('width', 64, 4096), ('height', 64, 4096), ('steps', 1, 200), ('cfg', 0, 100)]:
-                val = value.get(field)
-                if val is not None:
-                    if type(val) not in (int, float) or not math.isfinite(val) or not low <= val <= high or (field != 'cfg' and type(val) is not int):
-                        raise ValueError(f'Invalid {field}')
-                    if field in {'width', 'height'} and val % 32:
-                        raise ValueError('Dimensions must be multiples of 32')
-                    config[field] = val
-            if bool(config.get('width')) != bool(config.get('height')):
-                raise ValueError('Set both width and height, or leave both at workflow defaults')
-            if config.get('width') and not profile['comparison_resolution']:
-                raise ValueError('This workflow does not expose resolution through its Prompt Studio prompt node')
-            if any(config.get(k) is not None for k in ('steps', 'cfg')) and not any(
-                    profile['snapshot']['output'][n]['class_type'] == 'KCPP_PromptStudioSampler' for n in profile['comparison_samplers']):
-                raise ValueError('This workflow uses fixed sampling settings')
+            config = generation_settings(profile, value)
+            config.update(prompt=prompt, seeds=seeds, baseline=bool(value.get('baseline')))
             selection.sort(key=lambda p: (available[p]['step'] is None, available[p]['step'] or 0, available[p]['final']))
             columns = [{**available[p], 'label': ('Final · ' if available[p]['final'] else '') +
                         (f"Step {available[p]['step']}" if available[p]['step'] is not None else available[p]['name'])} for p in selection]
@@ -331,11 +382,56 @@ class Comparisons:
         self.active.add(identity)
         threading.Thread(target=self.worker, args=(identity, prepare), daemon=True).start()
 
+    def delete(self, identity):
+        if self.service.owner_url:
+            raise Conflict('Use the main LoRA Studio window to delete comparisons.')
+        with self.lock:
+            root = self.directory(identity)
+            if root != (self.root / identity).absolute():
+                raise ValueError('Cannot delete linked comparison folders')
+            data = self.load(identity)
+            if data['id'] != identity or data.get('kind') == 'training_preview':
+                raise ValueError('Choose a saved checkpoint comparison')
+            if identity in self.active or data['status'] in {'preparing', 'running', 'stopping'}:
+                raise Conflict('Stop the comparison and wait for it to finish before deleting it.')
+            if data['status'] == 'interrupted' and any(c['status'] in {'submitting', 'queued'} for c in data['cells']):
+                if not self.preview_idle(data):
+                    raise Conflict('Wait for queued generation to finish before deleting this comparison.')
+            # A re-run initially borrows its parent's snapshots until freeze copies them.
+            for other in self.list(data['job']):
+                if other.get('source_comparison') == identity:
+                    weights = self.directory(other['id']) / 'weights'
+                    if any(c.get('digest') and not (weights / (c['digest'] + '.safetensors')).is_file()
+                           for c in other['columns']):
+                        raise Conflict('Finish or delete the re-run that still needs these checkpoint copies.')
+            _check_tree(root)
+            # Keep the record until last so a locked file or interrupted cleanup can be retried.
+            data.update(status='deleting', error='Deletion is pending. Choose Delete comparison to finish removing the files.')
+            self.save(data)
+            manifest = root / 'comparison.json'
+            try:
+                for child in root.iterdir():
+                    if child != manifest:
+                        if child.is_dir():
+                            shutil.rmtree(child)
+                        else:
+                            child.unlink()
+                manifest.unlink()
+                root.rmdir()
+            except OSError as exc:
+                if root.exists() and not manifest.exists():
+                    self.save(data)
+                raise Conflict('Close any open comparison files and retry Delete comparison.') from exc
+            self.capabilities = {k: v for k, v in self.capabilities.items() if v[1] != identity}
+            return {'deleted': True}
+
     def action(self, identity, action):
         if self.service.owner_url:
             raise Conflict('Use the main LoRA Studio window to control comparisons.')
         with self.lock:
             data = self.load(identity)
+            if data['status'] == 'deleting':
+                raise Conflict('Choose Delete comparison to finish removing its files.')
             if action == 'stop':
                 if identity in self.active:
                     data['status'] = 'stopping'
@@ -485,7 +581,7 @@ class Comparisons:
             self.stopped.wait(2)
         raise RuntimeError('Studio stopped. Resume to retrieve the queued result.')
 
-    def worker(self, identity, prepare):
+    def worker(self, identity, prepare, *, release_lock=True):
         reservation = None
         try:
             data = self.load(identity)
@@ -500,13 +596,19 @@ class Comparisons:
             from . import llm
             settings = self.service.settings()
             owned_llm = llm._BACKENDS.get(settings['_llm_root'])
-            if owned_llm is not None:
+            if owned_llm is not None and release_lock:
                 owned_llm.release_used(settings)
-            reservation = ComparisonReservation(data['endpoint'], identity,
-                lambda: self.stopped.is_set() or self.load(identity)['status'] == 'stopping')
+            def stopping():
+                if self.stopped.is_set() or self.load(identity)['status'] == 'stopping':
+                    return True
+                if data.get('kind') == 'training_preview':
+                    event = self.service.cancel.get(data['job'])
+                    return bool(event and event.is_set()) or self.service.store.item('jobs', data['job'])['status'] != 'running'
+                return False
+            reservation = ComparisonReservation(data['endpoint'], identity, stopping)
             ready = reservation.begin()
             for cell in data['cells']:
-                if not ready or self.stopped.is_set() or self.load(identity)['status'] == 'stopping':
+                if not ready or stopping():
                     break
                 reservation.check()
                 if cell['status'] == 'complete':
@@ -554,6 +656,12 @@ class Comparisons:
                 self.update_cell(identity, cell)
             with self.lock:
                 data = self.load(identity)
+                if data.get('kind') == 'training_preview':
+                    reservation.check()
+                    unloaded = request(data['endpoint'] + '/promptstudio/lora-studio/generation/unload',
+                                       {'token': reservation.token}, timeout=120)
+                    if unloaded.get('unloaded') is not True:
+                        raise RuntimeError('Prompt Studio did not confirm model unload; training remains stopped.')
                 data['status'] = ('complete' if all(c['status'] == 'complete' for c in data['cells']) else
                                   'stopped' if data['status'] == 'stopping' else 'failed')
                 self.save(data)
@@ -566,7 +674,8 @@ class Comparisons:
             if reservation:
                 reservation.close()
             self.active.discard(identity)
-            self.service.job_lock.release()
+            if release_lock:
+                self.service.job_lock.release()
 
     def image(self, identity, name):
         data = self.load(identity)

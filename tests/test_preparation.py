@@ -37,6 +37,27 @@ class PreparationCase(unittest.TestCase):
         self.project = self.service.store.save_project({"description": "Synthetic colour panels", "trigger": "panels"})
         self.image = self.service.import_image(self.project["id"], {"name": "panels.png", "data": base64.b64encode(png()).decode()})["image"]
 
+    def test_thumbnail_matches_saved_crop_mask_and_refreshes_on_changes(self):
+        original = self.service.image_path(self.image).read_bytes()
+        options = {'mode': 'pad', 'crop_rect': [.5, 0, 1, 1], 'hide_mask': [
+            {'tool': 'rectangle', 'hide': True, 'size': .1, 'points': [[.6, .2], [.9, .4]]}]}
+        item = self.service.update_image(self.image['id'], {'revision': 1, 'preparation': options})
+        thumbnail = self.service.thumbnail(item['id'])
+        expected = render(self.service.image_path(item), self.service.dataset(self.project['id'])[0]['plan'])
+        expected.thumbnail((512, 512))
+        with Image.open(thumbnail) as actual:
+            self.assertEqual(actual.size, expected.size)
+            self.assertEqual(actual.tobytes(), expected.tobytes())
+        with patch('studio.service.render', side_effect=AssertionError('Cached thumbnail should be reused')):
+            self.assertEqual(self.service.thumbnail(item['id']), thumbnail)
+        item = self.service.update_image(item['id'], {'revision': item['revision'], 'preparation': {'crop_rect': [0, 0, .5, 1]}})
+        self.assertNotEqual(self.service.thumbnail(item['id']), thumbnail)
+        self.assertEqual(self.service.image_path(item).read_bytes(), original)
+
+    def test_thumbnail_keeps_original_when_no_content_was_modified(self):
+        item = self.service.import_image(self.project['id'], {'name': 'square.png', 'data': base64.b64encode(png(512, 512)).decode()})['image']
+        self.assertEqual(self.service.thumbnail(item['id']), self.service.image_path(item))
+
     def test_manual_crop_and_mask_survive_reload_and_match_frozen_export(self):
         options = {'mode': 'pad', 'crop_rect': [.5, 0, 1, 1], 'hide_mask': [
             {'tool': 'rectangle', 'hide': True, 'size': .1, 'points': [[.6, .2], [.9, .4]]}]}

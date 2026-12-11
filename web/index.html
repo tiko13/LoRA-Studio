@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>LoRA Studio</title><link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48"><link rel="icon" href="/lora-studio-icon.svg" type="image/svg+xml" sizes="any"><link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180"><link rel="stylesheet" href="/styles.css"><link rel="stylesheet" href="/setup.css"></head>
-<body>
+<body class="studio-page">
   <header class="studio-header">
     <a class="brand" href="/"><img class="brand-icon" src="/lora-studio-icon.svg" width="38" height="38" alt=""><span>LoRA Studio<small>One Stop LoRA Shop by tiko13</small></span></a>
     <div class="header-actions">
@@ -13,7 +13,7 @@
           <section id="promptstudio-section" class="status-section" data-state="checking"><div class="status-entry-head"><strong>Prompt Studio</strong><span class="status-entry-label">Checking…</span></div><span id="promptstudio-status" class="status-entry-detail"></span></section>
           <section id="llm-section" class="status-section" data-state="checking"><div class="status-entry-head"><strong>Backend LLM</strong><span class="status-entry-label">Checking…</span></div><span id="llm-status" class="status-entry-detail"></span></section>
           <section id="vision-section" class="status-section" data-state="checking"><div class="status-entry-head"><strong>Vision support</strong><span class="status-entry-label">Checking…</span></div><span id="vision-status" class="status-entry-detail"></span></section>
-          <section id="toolkit-section" class="status-section" data-state="checking"><div class="status-entry-head"><strong>AI Toolkit</strong><span class="status-entry-label">Checking…</span></div><span id="toolkit-status" class="status-entry-detail"></span></section>
+          <section id="toolkit-section" class="status-section" data-state="checking"><div class="status-entry-head"><strong>AI Toolkit</strong><span class="status-entry-label">Checking…</span></div><span id="toolkit-status" class="status-entry-detail" role="status"></span><progress id="toolkit-update-progress" aria-label="Updating AI Toolkit" hidden></progress><div class="status-actions"><button id="check-toolkit-update" type="button">Check for updates</button><button id="update-toolkit" type="button" hidden>Update AI Toolkit</button></div></section>
           <small id="status-checked">Connections have not been checked yet.</small>
           <div class="status-actions"><button id="refresh-connections" type="button">Refresh status</button><button data-action="settings" type="button">Settings</button></div>
           <div class="status-actions"><button id="restart-studio" type="button">Restart LoRA Studio</button></div>
@@ -25,13 +25,13 @@
   </header>
   <aside class="sidebar">
     <button id="new-project" class="primary wide">＋ New LoRA</button>
-    <div id="training-activity" aria-label="Training activity" aria-live="polite"></div>
+    <div id="training-activity" aria-label="Background activity" aria-live="polite"></div>
     <div class="section-label">YOUR PROJECTS</div><nav id="projects" aria-label="Projects"></nav>
     <div class="sidebar-bottom"><p>Local workspace<br><small>Your images and projects stay on this PC.</small></p></div>
   </aside>
   <div class="workspace">
     <div class="workspace-heading"><div><span class="eyebrow">WORKSPACE</span><h1 id="project-title">Your next LoRA starts here</h1></div><span id="save-state" role="status">Ready</span></div>
-    <nav class="tabs" aria-label="Project steps"><button data-tab="setup" class="active">01 <span>Base info</span></button><button data-tab="dataset">02 <span>Dataset</span></button><button data-tab="training">03 <span>Create</span></button><button data-tab="results">04 <span>Results</span></button><button data-tab="dashboard"><span>Dashboard</span></button></nav>
+    <nav class="tabs" aria-label="Project steps"><button data-tab="setup" class="active">01 <span>Base info</span></button><button data-tab="dataset">02 <span>Dataset</span></button><button data-tab="training">03 <span>Create</span></button><button data-tab="results">04 <span>Results</span></button><button data-tab="dashboard"><span>Dashboard</span></button><button data-tab="runs"><span>Runs & activity</span></button></nav>
     <div id="preparation-status" hidden></div>
     <div class="workspace-body"><main id="content"></main><aside id="inspector"></aside></div>
     <footer><span>Define · Prepare · Train</span><span>LoRA Studio · v0.1</span></footer>

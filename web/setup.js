@@ -10,6 +10,20 @@ export function setupWizard({api, state, onSaved, toast}) {
   dialog.setAttribute('aria-labelledby', 'setup-title');
   document.body.append(dialog);
   let profileList=[], modelList=[], manager=null, step = 0, draft, revision, status, report, busy = false, timer, vision = '', visionPassed = false, savedDraft, autoCheck, generation = 0;
+  let thinking=null, thinkingRequest=0;
+  async function refreshThinking() {
+    const requestId=++thinkingRequest, currentGeneration=generation;
+    thinking=null;
+    render();
+    try {
+      const result=await api('/llm/thinking','POST',Object.fromEntries(llmFields.map(k=>[k,draft[k]])));
+      if(requestId!==thinkingRequest||currentGeneration!==generation||!dialog.open)return;
+      capture();thinking=result;render();
+    } catch(error) {
+      if(requestId!==thinkingRequest||currentGeneration!==generation||!dialog.open)return;
+      capture();thinking={note:error.message};render();
+    }
+  }
   const capture = () => { for (const el of dialog.querySelectorAll('[name]')) if(fields.includes(el.name)&&!el.hasAttribute('data-llm-field'))draft[el.name] = el.type==='checkbox'?el.checked:el.value; captureLlm(dialog,draft); };
   const input = (name, label, hint = '') => `<label class="field">${label}<input name="${name}" value="${h(draft[name] || '')}" ${busy||active(status?.install)?'disabled':''}><small>${hint}</small></label>`;
   const row = (label, good, text) => `<div class="setup-check"><span class="badge ${good?'good':'warn'}">${good?'Ready':'Review'}</span><div><strong>${h(label)}</strong><p>${h(text)}</p></div></div>`;
@@ -30,7 +44,7 @@ export function setupWizard({api, state, onSaved, toast}) {
     let body;
     if (step === 0) body = `<span class="eyebrow">YOUR LOCAL TRAINING WORKSPACE</span><h3>A few checks before your first LoRA</h3><p class="muted">Connect the training backend and a local LLM. We’ll check what is available and help you fill in the gaps.</p><div class="setup-overview"><div><span>01</span><strong>Training backend</strong><p>Use an existing AI Toolkit installation or download a private copy.</p></div><div><span>02</span><strong>LLM & captions</strong><p>Reuse Prompt Studio’s connection or choose a standalone local endpoint. The Prompt Studio backend also enables direct checkpoint comparison.</p></div><div><span>03</span><strong>Review readiness</strong><p>Check the runtime, GPU and model support before training.</p></div></div><div class="note">You can prepare a dataset before training is ready. Reopen this wizard anytime from Settings → Run setup.</div>`;
     if (step === 1) body = `<h3>Connect AI Toolkit</h3><p class="muted">Already installed? Use the folder containing run.py and the Python executable from that installation.</p><div class="setup-fields">${input('toolkit_path','AI Toolkit folder')}${input('toolkit_python','AI Toolkit Python executable','Usually .venv/Scripts/python.exe on Windows or .venv/bin/python on Linux.')}</div><button data-setup="check" ${busy||installing?'disabled':''}>Save & check prerequisites</button><details class="setup-install" ${!draft.toolkit_path || installing?'open':''}><summary>Download and install AI Toolkit</summary><p>Downloads the official <a href="https://github.com/ostris/ai-toolkit" target="_blank" rel="noopener noreferrer">Ostris AI Toolkit</a> and runs its experimental installer manager. It chooses the Python and PyTorch build for your hardware. Downloads can be several GB and take a while.</p><p class="muted">Installs under <span class="setup-path">${h(status.managed_parent)}</span>. Existing installations are preserved. Models download later through AI Toolkit; some require license acceptance or a Hugging Face login in its environment.</p><div class="actions"><button data-setup="install" ${busy||installing?'disabled':''}>${['failed','cancelled','interrupted'].includes(job.status)?'Retry installation':'Download & install'}</button><a href="https://git-scm.com/downloads" target="_blank" rel="noopener noreferrer">Get Git</a><a href="https://github.com/ostris/ai-toolkit#installation" target="_blank" rel="noopener noreferrer">Installation guide</a></div></details><div id="setup-install-state" role="status">${job.status?`<div class="note"><strong>${h(job.phase)}</strong><p>${h(job.message || 'Installation continues if you close this wizard. Keep LoRA Studio running.')}</p>${installing?'<progress aria-label="Installing AI Toolkit"></progress><button data-setup="stop">Cancel installation</button>':''}${job.python?`<small class="setup-path">${h(job.python)}</small>`:''}</div>`:''}</div>${report?checks():''}`;
-    if (step === 2) body = `<h3>Choose your LLM backend</h3>${llmSettings(draft,{models:modelList,profiles:profileList,manager,installation:status.promptstudio_install,disabled:busy||installing})}<div class="actions"><button data-setup="check" ${busy||installing?'disabled':''}>Save & check connections</button><button data-setup="vision" ${busy||installing?'disabled':''}>Test vision with a sample image</button></div><p class="muted">The vision test sends a generated color swatch. Dedicated captioners such as JoyCaption remain in Settings.</p><div role="status">${h(vision)}</div>${report?checks():''}`;
+    if (step === 2) body = `<h3>Choose your LLM backend</h3>${llmSettings(draft,{models:modelList,profiles:profileList,manager,thinking,installation:status.promptstudio_install,disabled:busy||installing})}<div class="actions"><button data-setup="check" ${busy||installing?'disabled':''}>Save & check connections</button><button data-setup="vision" ${busy||installing?'disabled':''}>Test vision with a sample image</button></div><p class="muted">The vision test sends a generated color swatch. Dedicated captioners such as JoyCaption remain in Settings.</p><div role="status">${h(vision)}</div>${report?checks():''}`;
     if (step === 3) body = `<h3>${report?.training_ready?'Training runtime is available':'Review your setup'}</h3><p class="muted">${report?'These checks do not run training or verify model access, caption accuracy, or available memory for a particular model.':'Check prerequisites to see what is ready and what needs attention.'}</p>${checks()}<div class="note">Base-model downloads, licenses, and memory requirements depend on the model you choose. The Create step checks the selected architecture and dataset before launching AI Toolkit.</div><button data-setup="check" ${busy||installing?'disabled':''}>Save & run checks again</button>`;
     dialog.innerHTML = `<div class="modal-head"><div><span class="eyebrow">INITIAL SETUP</span><h2 id="setup-title">Welcome to LoRA Studio</h2></div><button data-setup="later" ${busy?'disabled':''} aria-label="Close setup">✕</button></div><nav class="setup-steps" aria-label="Setup steps">${['Welcome','AI Toolkit','LLM connection','Review'].map((name,i)=>`<button data-step="${i}" ${busy?'disabled':''} ${i===step?'aria-current="step"':''}><span>${i+1}</span>${name}</button>`).join('')}</nav><div class="setup-body">${body}</div><div id="setup-feedback" role="status">${busy?'Checking… This may take up to two minutes.':''}</div><div class="setup-footer"><button class="quiet" data-setup="later" ${busy?'disabled':''}>Set up later</button><div class="actions">${step?`<button data-setup="back" ${busy?'disabled':''}>Back</button>`:''}<button class="primary" data-setup="${step===3?'finish':'next'}" ${busy?'disabled':''}>${step===3?'Save & open workspace':'Continue'}</button></div></div>`;
   }
@@ -72,9 +86,9 @@ export function setupWizard({api, state, onSaved, toast}) {
   dialog.addEventListener('change', e=>{
     capture(); report = null; vision = ''; visionPassed=false;
     if(e.target.id==='setup-model') {draft.llm_model=e.target.value;render();}
-    else if(e.target.hasAttribute('data-backend-choice')) {draft.integration=e.target.value;manager=null;modelList=[];render();}
-    else if(e.target.name==='llm_provider'){modelList=[];delete draft._profileName;render();}
-    else if(e.target.name==='prompt_studio_url'){manager=null;render();}
+    else if(e.target.hasAttribute('data-backend-choice')) {draft.integration=e.target.value;manager=null;modelList=[];thinking=null;render();void refreshThinking();}
+    else if(e.target.name==='llm_provider'){modelList=[];delete draft._profileName;thinking=null;render();void refreshThinking();}
+    else if(['prompt_studio_url','llamacpp_config_profile'].includes(e.target.name)){manager=null;thinking=null;render();void refreshThinking();}
     else if(e.target.hasAttribute('data-mode-list')){render();}
     else if(e.target.hasAttribute('data-llm-saved-profile')){
       const selected=e.target.value, provider=draft.llm_provider;
@@ -101,12 +115,13 @@ export function setupWizard({api, state, onSaved, toast}) {
       if(action==='check'){report=await api('/setup/check','POST',{});modelList=report.connection.standalone.models||[];}
       if(action==='vision') {const result=await api('/setup/vision','POST',{});vision=result.reason;visionPassed=result.passed;}
       if(action==='install'){status=await api('/setup/install','POST',{});report=null;}
-      busy=false;render();
+      busy=false;render();if(action==='check')void refreshThinking();
     } catch(err){busy=false;render();dialog.querySelector('#setup-feedback').textContent=err.message;}
   });
   async function llmAction(action) {
     try {
       capture();
+      if(action==='refresh-thinking'){await refreshThinking();return;}
       if(action==='save-llm-profile'||action==='delete-llm-profile'){
         const provider=draft.llm_provider, selected=draft.llm_profile_selection?.[provider]||'';
         const library={...draft.llm_profile_library};
@@ -123,14 +138,14 @@ export function setupWizard({api, state, onSaved, toast}) {
       if(['new-profile','edit-profile'].includes(action)) {
         openConfigEditor(document.body,draft.llamacpp_config_profile,action==='new-profile',async result=>{
           draft.llamacpp_config_profile=result.config_profile;
-          profileList=(await api('/llm/profiles')).profiles;render();
+          profileList=(await api('/llm/profiles')).profiles;render();void refreshThinking();
         });return;
       }
       if(action==='manage-profiles') {
         openProfileManager(document.body,async result=>{
           if(draft.llamacpp_config_profile===result.deleted){draft.llamacpp_config_profile='';draft.llamacpp_autostart=false;}
           const latest=await api('/bootstrap');state.settings=latest.settings;savedDraft={...latest.settings};revision=latest.settings.settings_revision;
-          profileList=(await api('/llm/profiles')).profiles;render();
+          profileList=(await api('/llm/profiles')).profiles;render();void refreshThinking();
         });return;
       }
       busy=true;render();if(autoCheck)await autoCheck;
@@ -148,9 +163,10 @@ export function setupWizard({api, state, onSaved, toast}) {
     clearTimeout(timer);
     const bootstrap=await api('/bootstrap');
     state.settings=bootstrap.settings; draft={...state.settings}; savedDraft={...draft}; revision=draft.settings_revision;
-    status=bootstrap.onboarding; report=null; step=active(status.install)?1:startStep;profileList=[];modelList=[];manager=null; busy=false;vision='';visionPassed=false;autoCheck=null;
+    status=bootstrap.onboarding; report=null; step=active(status.install)?1:startStep;profileList=[];modelList=[];manager=null; busy=false;vision='';visionPassed=false;autoCheck=null;thinking=null;
     render();if(!dialog.open)dialog.showModal();timer=setTimeout(poll,2000);
     const currentGeneration=++generation, initial={...draft};
+    void refreshThinking();
     api('/llm/profiles').then(result=>{if(currentGeneration===generation&&dialog.open)profileList=result.profiles;}).catch(()=>{});
     if(!active(status.install)) {
       dialog.querySelector('#setup-feedback').textContent='Checking saved prerequisites in the background…';

@@ -8,8 +8,10 @@ from .domain import MODELS, conflicts, intent, intent_digest
 from .preparation import PROFILES, metadata, plan, render, decorate, bucket, dataset_advisories
 from .sample_prompts import effective, mode
 from .lora_metadata import public_metadata
+from .preparation_progress import stage
 from .categories import CATEGORY_VERSION
 from . import object_preparation as objects
+from . import moss
 
 def backend_status(settings):
     root = Path(settings.get("toolkit_path") or ".__not_configured__")
@@ -52,6 +54,11 @@ def preflight(project, images, settings, *, automatic=False, preparing=False):
         errors.append("Add a name and trigger in Base info.")
     if not included:
         errors.append("Import at least one training image.")
+    if project['training'].get('sample_workflow'):
+        if settings.get('integration') == 'standalone':
+            errors.append('Connect to Prompt Studio or turn off Prompt Studio workflow previews.')
+        if not project['training'].get('sample_workflow_id'):
+            errors.append('Select a Prompt Studio workflow for training previews.')
     if mode(project) == 'manual' and not project.get('sample_prompts', '').strip():
         errors.append('Add manual preview prompts or switch to Automatic preview prompts.')
     if len([p for p in project.get('sample_prompts', '').splitlines() if p.strip()]) > 12 and mode(project) == 'manual':
@@ -96,6 +103,9 @@ def preflight(project, images, settings, *, automatic=False, preparing=False):
         warnings.append("Above 1024 is an experimental training target. Check source detail and available memory; 2K has four times the pixels of 1K.")
     if project["model"] == "krea2":
         warnings.append("Training uses Krea 2 Raw. Built-in samples use Raw too; evaluate saved adapters on Turbo before judging final quality.")
+    if project['model'] in moss.MODEL_IDS:
+        warnings.append('MOSS built-in previews use the selected training model. Evaluate on that model first, then on SFT or Kromoss if intended; transfer quality is not guaranteed.')
+        warnings.append('MOSS needs its transformer, Qwen3.5-9B text encoder/tokenizer and FLUX.2 VAE. AI Toolkit resolves or downloads them on first use; existing ComfyUI files are not automatically shared.')
     if any(project["trigger"].casefold() not in i.get("caption", "").casefold() for i in caption_checks) and project["trigger"]:
         errors.append("Every included caption must identify the target with its trigger.")
     if 0 < len(included) < 10:
@@ -127,7 +137,9 @@ def config_for(project, dataset, output, run_id):
     layouts = list(shapes) if layout == "mixed" else [layout]
     samples = []
     for index, prompt in enumerate(prompts[:12]):
-        w, h = bucket(*shapes[layouts[index % len(layouts)]], t["resolution"], PROFILES[model["id"]]["multiple"])
+        # The trigger-on/off pair must have identical geometry and noise.
+        shape_index = 1 if mode(project) == 'optimizer_check' and index == 2 else index
+        w, h = bucket(*shapes[layouts[shape_index % len(layouts)]], t["resolution"], PROFILES[model["id"]]["multiple"])
         samples.append({"prompt": prompt, "width": w, "height": h})
     config = {"job": "extension", "config": {"name": "lora_" + run_id, "process": [{
         "type": "sd_trainer", "training_folder": str(output), "device": "cuda:0", "trigger_word": project["trigger"],
@@ -140,8 +152,9 @@ def config_for(project, dataset, output, run_id):
         "train": {"batch_size": 1, "steps": t["steps"], "gradient_accumulation": 1,
                   "train_unet": True, "train_text_encoder": False, "gradient_checkpointing": True,
                   "cache_text_embeddings": not sdxl, "noise_scheduler": "ddpm" if sdxl else "flowmatch",
-                  "optimizer": t.get("optimizer", "adamw8bit"), "lr": t["lr"], "dtype": "bf16",
-                  "disable_sampling": t.get('sample_every', 250) == 0,
+                  "optimizer": t.get("optimizer", "adamw8bit"),
+                  "lr": t.get("prodigy_multiplier", 1.0) if t.get("optimizer") == "prodigy" else t["lr"], "dtype": "bf16",
+                  "disable_sampling": t.get('sample_every', 250) == 0 or not (t.get('sample_toolkit', True) or t.get('sample_workflow', False)),
                   **({"optimizer_params": {"weight_decay": 0.0001}, "timestep_type": "sigmoid"}
                      if t.get("optimizer") == "automagic3" else {})},
         "model": model_config,
@@ -150,6 +163,15 @@ def config_for(project, dataset, output, run_id):
                    "seed": t["seed"], "walk_seed": False, "guidance_scale": 5 if sdxl else (1 if model["id"] == "qwen21" else 3.5),
                    "sample_steps": t.get('sample_steps', 40 if model["id"] == "qwen21" else 30)}}]},
         "meta": {}}
+    process = config['config']['process'][0]
+    if mode(project) == 'optimizer_check':
+        process['training_seed'] = t['seed']
+    if t.get('weight_decay') is not None:
+        process['train']['optimizer_params'] = {'weight_decay': t['weight_decay']}
+    if model['id'] == 'krea2':
+        process['train']['timestep_type'] = t.get('krea_timestep_type', 'sigmoid')
+    if model['id'] in moss.MODEL_IDS:
+        moss.configure(process, t)
     config["meta"] = public_metadata(project, config["config"]["process"][0], model)
     return config
 
@@ -169,6 +191,7 @@ def export_run(store, project, images, run_id, settings):
     for item in images:
         if not item.get("included", True):
             continue
+        stage("Exporting training image and caption", item)
         source = store.root / "images" / item["project"] / (item["id"] + item["extension"])
         item = {**item, **metadata(source)}
         geometry = plan(project, item)
@@ -180,6 +203,7 @@ def export_run(store, project, images, run_id, settings):
             objects.render_mask(source, project, item, geometry).save(masks / (item['id'] + '.png'))
         prepared_images.append(decorate(project, item))
         (dataset / (item["id"] + ".txt")).write_text(item["caption"], encoding="utf-8")
+    stage("Writing training bundle")
     config = config_for(project, dataset.resolve(), output.resolve(), run_id)
     if masked:
         config['config']['process'][0]['datasets'][0].update(mask_path=str(masks.resolve()), mask_min_value=0, invert_mask=False)
@@ -196,6 +220,9 @@ def export_run(store, project, images, run_id, settings):
     (root / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     # ZIP config uses paths relative to the extracted bundle, not this machine.
     portable = config_for(project, "./dataset", "./output", run_id)
+    # Standalone AI Toolkit bundles have no live Studio callback/bridge.
+    portable['config']['process'][0]['train']['disable_sampling'] = (
+        project['training'].get('sample_every', 250) == 0 or not project['training'].get('sample_toolkit', True))
     if masked:
         portable['config']['process'][0]['datasets'][0].update(mask_path='./masks', mask_min_value=0, invert_mask=False)
     with zipfile.ZipFile(root / "training-bundle.zip", "w", zipfile.ZIP_DEFLATED) as bundle:

@@ -81,7 +81,11 @@ Read more about [caption sources and review](docs/user-guide.md#caption-source),
 
 The **Dashboard** brings together progress, loss, resource monitoring, logs, checkpoints and preview images. Adjust checkpoint and preview intervals before training, or use **Save checkpoint now** and **Generate previews** with a compatible installed backend.
 
+Under **Checkpoint sampling**, switch training-base previews and Prompt Studio workflow previews independently during a run. Training-base sampling starts on and workflow sampling starts off. The next sampling point uses the saved choices, including the model and generation settings selected in **Workflow settings**.
+
 **Pause & save** preserves a resumable checkpoint and releases the trainer's GPU memory. Resume uses the frozen run. **Continue training** extends a completed run when its final weights and optimizer state are available. **Cancel run** retains files already saved.
+
+With the updated Prompt Studio bridge, clicking **Generate** during training offers to pause at the next scheduled checkpoint and resume automatically after generation, queue generation until training completes, or cancel. Keep the submitting Image or Video Studio tab open while it waits.
 
 When a project's latest training run finishes successfully, its sidebar entry shows a green **Training complete** badge. The badge is restored from saved run history after reloading; continuing training shows the current training status until it finishes again.
 
@@ -105,9 +109,15 @@ See the [metadata reader contract](docs/user-guide.md#reader-contract-for-other-
 
 ## Setup and models
 
-The model catalog currently includes **Krea 2 Raw**, **Qwen Image 2.1**, **FLUX.1 Dev** and **SDXL**. Studio checks whether the installed AI Toolkit supports the selected architecture. Hardware, VRAM, model access and dependencies depend on that backend and model; a catalog entry is not a tested hardware or quality guarantee.
+The model catalog currently includes **Krea 2 Raw**, **Qwen Image 2.1**, **MOSS Image Base/SFT**, **FLUX.1 Dev** and **SDXL**. Studio checks whether the installed AI Toolkit supports the selected architecture. Hardware, VRAM, model access and dependencies depend on that backend and model; a catalog entry is not a tested hardware or quality guarantee.
+
+For MOSS requirements, starter settings, memory options and evaluation guidance, see [MOSS training](docs/moss-training.md).
 
 The setup wizard can connect an existing AI Toolkit installation or download a separate managed copy. Managed installation requires **Git** and at least **10 GB of free space**, with additional space needed for models, datasets and outputs. Existing Toolkit installations are not updated by the wizard.
+
+Open the **system status dot → AI Toolkit** to check for updates or choose **Update AI Toolkit**. Code checks run in the background and are cached for an hour; **Check for updates** refreshes them immediately. The panel shows update stages and retains completion or failure across reloads. Studio verifies the updated Git revision and Python runtime before confirming success. Finish Studio jobs and stop AI Toolkit's own queue first; keep Studio open during the update. Waiting jobs in a stopped Toolkit queue can stay queued during an update; running or stopping jobs still block it. Leave the Toolkit queue stopped until the update completes.
+
+Updates use AI Toolkit's built-in manager for its selected `.venv`/`venv`. Other configured Python environments, including embedded installations, use a fast-forward code update, submodules and the upstream `requirements.txt` installer in that same Python. Local tracked changes or diverged branches require manual resolution; Studio never resets or cleans the checkout. Private diagnostics are in `data/toolkit-update/update.log`. A failed or interrupted update can be retried from the panel. This checks runtime readiness, not training quality.
 
 For the LLM connection, choose explicitly between:
 

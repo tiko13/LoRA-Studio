@@ -19,8 +19,7 @@ export function newProjectAction({state, save, api, selectProject, toast}) {
         reused = true;
       }
       state.projects = [project, ...state.projects.filter(p => p.id !== project.id)];
-      state.tab = 'setup';
-      await selectProject(project.id);
+      await selectProject(project.id, {tab:'setup'});
       if (reused) toast('An empty LoRA project already exists, switching to it.', false, 'success');
     } finally {
       pending = false;

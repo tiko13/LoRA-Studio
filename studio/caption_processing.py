@@ -8,6 +8,7 @@ from .domain import intent, intent_digest, parse_caption, bounded_text
 from .categories import text_instruction, assemble_caption
 from . import style_preparation as styles
 from . import concept_preparation as concepts
+from . import moss
 
 FORMATTER_VERSION = 4
 LETTERING_CLAIM = r'\b(?:watermark\w*|lettering|letters|text\s+(?:reading|reads|saying|printed)|words?\s+(?:reading|printed)|the text)\b'
@@ -137,6 +138,14 @@ def unrelated_facts(facts, observations):
     extracted=terms(' '.join(f.get('text','') for f in facts))
     return len(extracted)>=8 and len(extracted & terms(observations))/len(extracted)<.5
 
+def reviewed_caption_current(project, image):
+    """A human confirmation takes precedence over automatic formatter upgrades."""
+    return bool(image.get('reviewed') and image.get('caption') and
+                image.get('intent_digest') == intent_digest(project) and
+                image.get('caption_preparation_digest') == image.get('plan', {}).get('digest') and
+                image.get('caption_preparation_digest'))
+
+
 def caption_text_current(project, image):
     policy = {a['id']: a['resolved'] for a in intent(project)['attributes']}
     source = sentences(image.get('observations', ''))
@@ -203,9 +212,12 @@ def processing_instruction(project, observations, feedback=None):
         'When clothing is change, preserve explicitly observed exposed anatomy: generic nude/topless is not a substitute '
         'for a stated visible body part. Never add anatomy that the observations do not establish as visible. '
         'Required explicit visibility concepts from affirmative source sentences: ' + json.dumps(required_exposure(observations, project)) + '. '
-        'Do not remove pose, clothing, exposure, background or lighting merely because the person identity/body is keep. '
-        'Prefer a concise caption of the main context. For pose, select the broad body position and clothing interaction; '
-        'omit fine left/right limb choreography. For setting, select the main surface or room instead of cataloguing incidental objects. '
+        'Do not remove pose, clothing, exposure, background or lighting merely because the person identity/body is keep. ' +
+        ('MOSS Image: retain useful visible composition, spatial relationships, setting and lighting details. '
+         'Use descriptive natural language, with every fact grounded in the observations. '
+         if project['model'] in moss.MODEL_IDS else
+         'Prefer a concise caption of the main context. For pose, select the broad body position and clothing interaction; '
+         'omit fine left/right limb choreography. For setting, select the main surface or room instead of cataloguing incidental objects. ') +
         'Preserve partial coverage as partial coverage, never upgrade it to complete exposure. '
         'Do not add a hairstyle, framing label, sleeve length or background object just because it is typical. '
         'Never turn a background view into the location of the person. '

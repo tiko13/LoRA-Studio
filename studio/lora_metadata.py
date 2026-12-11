@@ -68,6 +68,15 @@ def public_metadata(project, process, model):
     }
     if model["id"] == "krea2":
         training["model"]["weight_source"] = project["training"].get("krea_weights", "original")
+    if 'training_seed' in process:
+        training['training_seed'] = process['training_seed']
+    if model['arch'] == 'moss_image':
+        # Only public numerical choices; never serialize arbitrary model kwargs.
+        training['model'].update(low_vram=process['model']['low_vram'],
+                                 sample_shift=process['model']['model_kwargs']['sample_shift'],
+                                 uncond_skip_layers=list(process['model']['model_kwargs']['uncond_skip_layers']))
+        training['network']['network_kwargs'] = {
+            'ignore_if_contains': list(process['network']['network_kwargs']['ignore_if_contains'])}
     public = {"schema_version": SCHEMA_VERSION, "studio_version": STUDIO_VERSION,
               "name": project["name"], **fields, "training": training}
     # AI Toolkit expands literal [name] in metadata. Escape its opening bracket

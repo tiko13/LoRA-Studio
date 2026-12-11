@@ -140,7 +140,7 @@ def generate(project, images, settings):
     complete = None
     if settings['integration'] != 'standalone':
         try:
-            bridge = PromptStudio(settings['prompt_studio_url'])
+            bridge = PromptStudio(settings['prompt_studio_url'], settings.get('llm_thinking_mode', ''))
             connection = bridge.connection()
             complete = lambda text: bridge.text(text, connection)
         except (ValueError, RuntimeError):
@@ -166,6 +166,25 @@ def generate(project, images, settings):
 
 
 def effective(project, images, generated=None):
+    if mode(project) == 'optimizer_check':
+        if generated and generated.get('source') == 'optimizer_check':
+            return generated
+        trigger = project['trigger'].strip()
+        category = {'character': 'a person', 'object': 'an object', 'style': 'an image', 'concept': 'a scene'}[project['kind']]
+        # Build the pair from one scene so only the trigger changes. A neutral
+        # anchor also keeps the untriggered prompt grammatical for style LoRAs.
+        neutral = fallback({**project, 'trigger': category}, images)[2]['text']
+        neutral = neutral.removeprefix('an image in the style of ').removeprefix('a clear depiction of ')
+        if trigger:
+            neutral = re.sub(r'(?<!\w)' + re.escape(trigger) + r'(?!\w)', '', neutral, flags=re.I)
+        neutral = ', '.join(part.strip() for part in neutral.split(',') if part.strip())
+        if not neutral:
+            neutral = 'A photograph' if trigger.casefold() != 'a photograph' else 'An image'
+        prompts = [fallback(project, images)[0],
+                   {'role': 'changed scene', 'text': f'{trigger}, {neutral}'.strip(' ,')},
+                   {'role': 'without trigger', 'text': neutral}]
+        return {'source': 'optimizer_check', 'prompts': prompts,
+                'note': 'Compare the familiar scene with a changed scene, then check the same changed scene without the trigger. The pair shares its seed and dimensions.'}
     if mode(project) == 'manual':
         lines = [p.strip() for p in project.get('sample_prompts', '').splitlines() if p.strip()]
         if not lines:

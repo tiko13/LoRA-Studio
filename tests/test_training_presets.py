@@ -14,6 +14,26 @@ ROOT.mkdir(parents=True, exist_ok=True)
 
 
 class PresetCase(unittest.TestCase):
+    def test_prodigy_multiplier_decay_and_timesteps_reach_frozen_run_and_preset(self):
+        project = normalize_project({'model': 'krea2', 'training': {
+            'optimizer': 'prodigy', 'lr': 0.0003, 'prodigy_multiplier': 0.5,
+            'weight_decay': 0, 'krea_timestep_type': 'linear'}})
+        config = config_for(project, 'dataset', 'output', 'test')
+        train = config['config']['process'][0]['train']
+        self.assertEqual((train['lr'], train['optimizer'], train['optimizer_params'], train['timestep_type']),
+                         (0.5, 'prodigy', {'weight_decay': 0}, 'linear'))
+        preset = from_run('test', config, {'project': project, 'run_id': 'test'})
+        self.assertEqual((preset['training']['lr'], preset['training']['prodigy_multiplier']), (0.0003, 0.5))
+        for optimizer in ('adamw8bit', 'automagic3'):
+            p = normalize_project({**project, 'training': {**project['training'], 'optimizer': optimizer}})
+            train = config_for(p, 'dataset', 'output', 'test')['config']['process'][0]['train']
+            self.assertEqual((train['lr'], train['optimizer_params'], train['timestep_type']),
+                             (0.0003, {'weight_decay': 0}, 'linear'))
+        for field, value in [('prodigy_multiplier', 0.09), ('prodigy_multiplier', float('nan')),
+                             ('weight_decay', True), ('krea_timestep_type', 'bad')]:
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                normalize_project({'training': {field: value}})
+
     def test_new_trigger_is_automatic_and_existing_choices_survive(self):
         p = self.service.store.save_project({})
         self.assertRegex(p['trigger'], r'^lora_[0-9a-f]{10}$')

@@ -124,6 +124,58 @@ class StudioCase(unittest.TestCase):
         image=self.service.update_image(image['id'],{'revision':image['revision'],'reviewed':True})
         self.assertTrue(image['reviewed'])
         self.assertEqual(image['intent_digest'],intent_digest(self.project))
+    def approval_batch(self):
+        first = self.ready_image()
+        first.update(reviewed=False, manual=False, observations='Synthetic observation')
+        second = {**first, 'id': 'second-fixture', 'included': False, 'manual': True}
+        for item in (first, second):
+            self.service.store.put_item('images', item)
+        return {'revision': self.project['revision'], 'images': {i['id']: i['revision'] for i in (first, second)}}
+
+    def test_approve_all_preserves_caption_data_and_exclusions(self):
+        value = self.approval_batch()
+        before = self.service.store.items('images', self.project['id'])
+        self.assertEqual(self.service.approve_all(self.project['id'], value), {'approved': 2})
+        for old in before:
+            item = self.service.store.item('images', old['id'])
+            self.assertTrue(item['reviewed'])
+            self.assertEqual(item['intent_digest'], intent_digest(self.project))
+            self.assertTrue(item['caption_preparation_digest'])
+            self.assertEqual(item['revision'], old['revision'] + 1)
+            for key in ('caption', 'manual', 'included', 'history', 'observations'):
+                self.assertEqual(item[key], old[key])
+
+    def test_approve_all_rolls_back_invalid_caption(self):
+        value = self.approval_batch()
+        second = self.service.store.item('images', 'second-fixture')
+        second['caption'] = 'missing the required trigger'
+        self.service.store.put_item('images', second)
+        before = self.service.store.items('images', self.project['id'])
+        with self.assertRaisesRegex(ValueError, 'trigger'):
+            self.service.approve_all(self.project['id'], value)
+        self.assertEqual(self.service.store.items('images', self.project['id']), before)
+
+    def test_approve_all_rejects_stale_or_incomplete_batch(self):
+        value = self.approval_batch()
+        for stale in ({**value, 'revision': 0}, {**value, 'images': {}},
+                      {**value, 'images': {**value['images'], 'second-fixture': 0}}):
+            with self.assertRaises(Conflict):
+                self.service.approve_all(self.project['id'], stale)
+        second = self.service.store.item('images', 'second-fixture')
+        second['caption'] = '  '
+        self.service.store.put_item('images', second)
+        with self.assertRaisesRegex(ValueError, 'Every image'):
+            self.service.approve_all(self.project['id'], value)
+        self.assertTrue(all(not i['reviewed'] for i in self.service.store.items('images', self.project['id'])))
+
+    def test_approve_all_rejects_empty_and_locked_projects(self):
+        with self.assertRaisesRegex(ValueError, 'Every image'):
+            self.service.approve_all(self.project['id'], {'revision': self.project['revision'], 'images': {}})
+        value = self.approval_batch()
+        self.service.store.lock_preparation(self.project['id'], 'synthetic-run')
+        with self.assertRaisesRegex(Conflict, 'locked'):
+            self.service.approve_all(self.project['id'], value)
+
     def test_interrupted_run_recovery_checks_process(self):
         job={'id':'old-run','project':self.project['id'],'kind':'train','status':'interrupted','pid':12345}
         self.service.store.put_item('jobs',job)
@@ -251,5 +303,20 @@ class HTTPCase(unittest.TestCase):
             with self.assertRaises(urllib.error.HTTPError) as error:urllib.request.urlopen(req)
             self.assertEqual(error.exception.code,code)
             error.exception.close()
+
+    def test_activity_includes_preparation_progress_without_private_payloads(self):
+        project=self.server.service.store.save_project({'name':'Synthetic preparation'})
+        for kind in ('prepare', 'caption', 'verify', 'preview_prompts', 'detect', 'export'):
+            self.server.service.store.put_item('jobs', {'id':kind, 'project':project['id'], 'kind':kind,
+                'status':'running', 'created':1, 'phase':'Reading images', 'total':8, 'observed':3,
+                'completed':0, 'snapshot':{'description':'synthetic private payload'}, 'messages':['synthetic private log']})
+        with urllib.request.urlopen(self.url+'/api/activity') as response:
+            activity=json.load(response)
+        self.assertEqual(activity['scope'], 'all')
+        self.assertEqual(len(activity['jobs']), 6)
+        for job in activity['jobs']:
+            self.assertEqual((job['observed'],job['completed'],job['total']), (3,0,8))
+            self.assertNotIn('snapshot', job)
+            self.assertNotIn('messages', job)
 
 if __name__=='__main__':unittest.main()

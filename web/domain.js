@@ -1,4 +1,5 @@
 export function escapeHTML(value) { return String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch])); }
+export const allImagesCaptioned = images => images.length > 0 && images.every(image => Boolean(image.caption?.trim()));
 export function imageState(image, digest) {
   if (!image.included) return {label:'Excluded', tone:''};
   if (image.object_selection && image.object_selection.status!=='ready') return {label:'Object selection needed', tone:'warn'};

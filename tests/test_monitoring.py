@@ -11,6 +11,7 @@ from unittest.mock import patch
 import zipfile
 
 from studio.domain import normalize_project
+from studio.generation_handoff import GenerationHandoff
 from studio.monitoring import TrainingMonitor, parse_log, resume_checkpoint, control_database, native_flag, write_json, run_config
 from studio.service import Service
 from studio.trainer import config_for
@@ -90,6 +91,85 @@ class MonitoringCase(unittest.TestCase):
         with self.assertRaises(ValueError):
             resume_checkpoint(self.root, parse_log(self.log.read_text(), 100), 100, validate=True)
 
+    def test_generate_at_next_checkpoint_resumes_only_after_gpu_drains(self):
+        self.service.cancel['test-run'] = threading.Event()
+        db = control_database(self.root, 'test-run')
+        with patch.object(threading.Thread, 'start'):
+            handoff = GenerationHandoff(self.service)
+        ticket = {'job': 'test-run', 'mode': 'pause', 'ticket': 'a' * 32, 'endpoint': 'http://127.0.0.1:19090'}
+        queued = {**ticket, 'mode': 'queue', 'ticket': 'b' * 32}
+        self.assertFalse(handoff.action('begin', queued)['ready'])
+        with self.assertRaisesRegex(ValueError, 'Another Prompt Studio instance'):
+            handoff.action('begin', {**ticket, 'endpoint': 'http://localhost:19091'})
+        self.assertFalse(handoff.action('begin', ticket)['ready'])
+        with closing(sqlite3.connect(db)) as conn:
+            self.assertEqual(conn.execute('SELECT save_now FROM Job').fetchone()[0], 0)
+        with patch('studio.monitoring.gpu_metrics', return_value={}):
+            self.checkpoint(25, complete=False)
+            self.monitor.tick()
+            self.assertFalse(self.service.cancel['test-run'].is_set())
+            self.checkpoint(25)
+            self.monitor.tick()
+            self.assertTrue(self.service.cancel['test-run'].is_set())
+            self.assertFalse(handoff.action('pulse', ticket)['ready'])
+            self.job.update(status='cancelled', pid=None)
+            self.service.store.put_item('jobs', self.job)
+            self.monitor.tick()
+        self.assertTrue(handoff.action('pulse', ticket)['ready'])
+        self.assertFalse(handoff.action('pulse', queued)['ready'])
+        handoff.action('finish', ticket)
+        with patch.object(self.service, 'resume_training') as resume:
+            with patch.object(handoff, 'gpu_idle', return_value=False):
+                handoff.tick()
+                resume.assert_not_called()
+                self.assertTrue(self.service.job_lock.locked())
+            with patch.object(handoff, 'gpu_idle', return_value=True):
+                handoff.tick()
+                handoff.tick()
+                resume.assert_called_once_with('test-run', generation_endpoint=ticket['endpoint'])
+            self.assertFalse(self.service.job_lock.locked())
+        self.job['status'] = 'complete'
+        self.service.store.put_item('jobs', self.job)
+        self.assertTrue(handoff.action('pulse', queued)['ready'])
+
+    def test_final_checkpoint_finishes_naturally_and_abandoned_pause_withdraws(self):
+        self.service.cancel['test-run'] = threading.Event()
+        with patch.object(threading.Thread, 'start'):
+            handoff = GenerationHandoff(self.service)
+        ticket = {'job': 'test-run', 'mode': 'pause', 'ticket': 'a' * 32}
+        handoff.action('begin', ticket)
+        self.checkpoint(100)
+        with patch('studio.monitoring.gpu_metrics', return_value={}):
+            self.monitor.tick()
+        self.assertFalse(self.service.cancel['test-run'].is_set())
+        handoff.action('finish', ticket)
+        handoff.tick()
+        self.assertEqual(self.monitor.snapshot('test-run')['status'], 'running')
+        self.assertIsNone(handoff.state['resume'])
+
+    def test_handoff_recovers_after_checkpoint_stop_before_paused_status_is_saved(self):
+        self.service.cancel['test-run'] = threading.Event()
+        ticket = {'job': 'test-run', 'mode': 'pause', 'ticket': 'c' * 32}
+        with patch.object(threading.Thread, 'start'):
+            handoff = GenerationHandoff(self.service)
+        handoff.action('begin', ticket)
+        self.checkpoint(25)
+        with patch('studio.monitoring.gpu_metrics', return_value={}):
+            self.monitor.tick()
+        self.job.update(status='cancelled', pid=None)
+        self.service.store.put_item('jobs', self.job)
+        rebooted = Service(self.service.store.root)
+        with patch.object(threading.Thread, 'start'):
+            restored = GenerationHandoff(rebooted)
+        self.assertIsNotNone(rebooted._monitor)
+        self.assertFalse(restored.action('pulse', ticket)['ready'])
+        rebooted.monitor.tick()
+        self.assertTrue(restored.action('pulse', ticket)['ready'])
+        restored.action('finish', ticket)
+        with patch.object(restored, 'gpu_idle', return_value=True), patch.object(rebooted, 'resume_training') as resume:
+            restored.tick()
+            resume.assert_called_once()
+
     def test_checkpoint_integrity_and_completed_run(self):
         path = self.checkpoint(25)
         parsed = parse_log(self.log.read_text(), 100)
@@ -133,6 +213,28 @@ class MonitoringCase(unittest.TestCase):
         self.assertEqual(seen, {'steps': 100, 'resume': True})
         self.assertEqual(job['attempt_history'][0]['status'], 'paused')
         self.assertFalse(self.service.job_lock.locked())
+
+    def test_automatic_resume_requires_confirmed_comfy_unload(self):
+        self.checkpoint(25)
+        self.job.update(status='paused', finished=time.time(), pid=None)
+        self.service.store.put_item('jobs', self.job)
+        endpoint = 'http://127.0.0.1:19090'
+        with patch('studio.comparisons.ComparisonReservation') as reservation, \
+                patch('studio.service.request', return_value={'unloaded': False}) as request, \
+                patch.object(self.service, 'launch_training') as launch:
+            reservation.return_value.token = 'synthetic'
+            self.service.resume_training('test-run', generation_endpoint=endpoint)
+            for _ in range(150):
+                job = self.service.store.item('jobs', 'test-run')
+                if job['status'] == 'failed':
+                    break
+                time.sleep(.02)
+            self.assertEqual(job['status'], 'failed')
+            self.assertIn('release generation memory', job['error'])
+            request.assert_called_once_with(endpoint + '/promptstudio/lora-studio/generation/unload',
+                                            {'token': 'synthetic'}, timeout=120)
+            reservation.return_value.close.assert_called_once()
+            launch.assert_not_called()
 
     def test_checkpoint_and_preview_cadence_and_disabled_sampling(self):
         p = normalize_project({'training': {'checkpoint_every': 71, 'sample_every': 83, 'keep_checkpoints': 4, 'sample_steps': 19}})

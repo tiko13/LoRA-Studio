@@ -34,3 +34,22 @@ test('failed polling clears ready and working states',()=>{
   assert.equal(view.rows.llm.state,'offline');
   assert.equal(view.rows.promptstudio.state,'offline');
 });
+
+
+test('Toolkit updates affect the dot, progress, completion and retry states',()=>{
+  let view=connectionStatus(snapshot,connection,settings,'',{available:true,message:'2 new commits'});
+  assert.equal(view.tone,'attention');
+  assert.match(view.summary,/update available/);
+  view=connectionStatus(snapshot,connection,settings,'',{job:{status:'running',phase:'Installing requirements',message:'Keep Studio open'}});
+  assert.equal(view.tone,'busy');
+  assert.equal(view.rows.toolkit.status,'Installing requirements');
+  assert.equal(view.summary,'AI Toolkit is updating');
+  for(const status of ['failed','interrupted']) {
+    view=connectionStatus(snapshot,connection,settings,'',{job:{status,phase:'Update needs attention',message:'Retry'}});
+    assert.equal(view.tone,'attention');
+    assert.equal(view.rows.toolkit.detail,'Retry');
+  }
+  view=connectionStatus(snapshot,connection,settings,'',{job:{status:'complete',message:'Verified'}});
+  assert.equal(view.rows.toolkit.status,'Update complete');
+  assert.equal(view.tone,'idle');
+});

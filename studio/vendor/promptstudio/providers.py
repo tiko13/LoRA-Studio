@@ -292,7 +292,7 @@ _LLAMACPP_ABORTED_RESPONSES = set()
 
 _LLAMACPP_RESPONSE_LOCK = threading.Lock()
 
-def _post_llamacpp_chat(base_url, payload, timeout, response_hook=None, cancellation_check=None):
+def _post_llamacpp_chat(base_url, payload, timeout, response_hook=None, cancellation_check=None, delta_hook=None):
     """Read llama-server's SSE chat stream while keeping it externally cancellable."""
     data = json.dumps({**payload, "stream": True}).encode("utf-8")
     request = urllib.request.Request(
@@ -353,6 +353,8 @@ def _post_llamacpp_chat(base_url, payload, timeout, response_hook=None, cancella
                 continue
             delta = choice.get("delta")
             if isinstance(delta, dict):
+                if delta_hook is not None:
+                    delta_hook(delta)
                 content_received = False
                 if delta.get("content") is not None:
                     content = str(delta["content"])
@@ -983,6 +985,7 @@ def _generate_llamacpp(
     presence_penalty=0.0,
     reasoning_budget_tokens=0,
     response_schema=None,
+    delta_hook=None,
 ):
     def ensure_active():
         if cancellation_check is not None and cancellation_check():
@@ -1098,6 +1101,7 @@ def _generate_llamacpp(
         timeout,
         response_hook=response_hook,
         cancellation_check=cancellation_check,
+        delta_hook=delta_hook,
     )
     ensure_active()
     try:

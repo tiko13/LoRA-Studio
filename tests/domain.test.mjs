@@ -1,15 +1,56 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {escapeHTML,imageState,resolvedAttributes} from '../web/domain.js';
+import {escapeHTML,imageState,resolvedAttributes,allImagesCaptioned} from '../web/domain.js';
 import {datasetSummary,prepSummary,coverageSummary,coverageControls,reviewPreparation} from '../web/preparation.js';
 import {captionEvidence} from '../web/review.js';
-import {presetPanel, previewPanel, promptMode} from '../web/training.js';
+import {presetPanel, previewPanel, promptMode, modelTrainingPanel, applyModelDefaults, optimizerFields} from '../web/training.js';
+
+test('optimizer controls use the active rate and keep the comparison prompt source distinct',()=>{
+  const project={model:'krea2',training:{optimizer:'prodigy',lr:0.0003,prodigy_multiplier:0.5,krea_timestep_type:'linear'}};
+  assert.match(optimizerFields(project),/data-field="training.prodigy_multiplier"[^>]+value="0.5"/);
+  assert.doesNotMatch(optimizerFields(project),/data-field="training.lr"/);
+  project.training.optimizer='adamw8bit';
+  assert.match(optimizerFields(project),/data-field="training.lr"[^>]+value="0.0003"/);
+  assert.match(optimizerFields(project),/value="linear" selected/);
+  const panel=previewPanel({...project,sample_prompt_mode:'optimizer_check'},{prompts:[{role:'without trigger',text:'a scene'}]});
+  assert.match(panel,/value="optimizer_check" selected/);
+  assert.match(panel,/without trigger/);
+  assert.doesNotMatch(panel,/data-action="generate-previews"/);
+});
+
+test('MOSS starter settings require explicit application and preserve unrelated choices',()=>{
+  const p={model:'moss_base',training_preset:'old',sample_prompts:'synthetic draft',training:{gpu:2,rank:32,sample_workflow:true,sample_workflow_id:'synthetic'}};
+  const model={id:'moss_base',training_defaults:{rank:16,sample_steps:50},training_note:'<synthetic>'};
+  const before=structuredClone(p);
+  const html=modelTrainingPanel(p,model);
+  assert.deepEqual(p,before);
+  assert.match(html,/Apply MOSS starter settings/);
+  assert.match(html,/&lt;synthetic&gt;/);
+  assert.ok(applyModelDefaults(p,model));
+  assert.equal(p.training.rank,16);
+  assert.equal(p.training.sample_steps,50);
+  assert.equal(p.training.gpu,2);
+  assert.equal(p.training.sample_workflow_id,'synthetic');
+  assert.equal(p.sample_prompts,'synthetic draft');
+  assert.equal(p.training_preset,'');
+  p.preparation_lock=true;
+  assert.equal(applyModelDefaults(p,model),false);
+  assert.equal(applyModelDefaults(p,{...model,id:'moss_sft'}),false);
+  assert.equal(modelTrainingPanel(p,{id:'krea2'}),'');
+});
 import {objectControls} from '../web/object-preparation.js';
 import {styleSettings,styleSummary} from '../web/style-preparation.js';
 import {conceptSettings,conceptSummary} from '../web/concept-preparation.js';
 import {llmSettings,captureLlm} from '../web/llm-settings.js';
-import {comparisonGrid,comparisonList} from '../web/comparisons.js';
+import {comparisonGrid,comparisonList,selectedCheckpoints} from '../web/comparisons.js';
 import {newProjectAction} from '../web/project-lifecycle.js';
+
+test('Approve all requires captions on every image, including excluded images',()=>{
+  assert.equal(allImagesCaptioned([]),false);
+  assert.equal(allImagesCaptioned([{caption:'caption'},{caption:'  ',included:false}]),false);
+  assert.equal(allImagesCaptioned([{caption:'caption'},{}]),false);
+  assert.equal(allImagesCaptioned([{caption:'caption'},{caption:'another',included:false}]),true);
+});
 
 test('New LoRA preserves the selected empty project and reports a red error',async()=>{
   const project={id:'empty',name:'Saved draft'};
@@ -32,7 +73,7 @@ test('New LoRA switches to another empty project with a green notice and no dupl
   let selected;
   const create=newProjectAction({state,save:async()=>{},api:async()=>{
     throw Object.assign(new Error(),{code:'empty_project_exists',project});
-  },selectProject:async id=>{selected=id;},toast:(...args)=>notices.push(args)});
+  },selectProject:async (id,target)=>{selected=id;state.tab=target.tab;},toast:(...args)=>notices.push(args)});
   await create();
   assert.equal(selected,'empty');assert.equal(state.tab,'setup');assert.equal(state.projects.length,2);
   assert.deepEqual(notices,[['An empty LoRA project already exists, switching to it.',false,'success']]);
@@ -61,6 +102,24 @@ test('comparison grid keeps seed rows and checkpoint columns and escapes saved c
   assert.equal((html.match(/scope="row"/g)||[]).length,2);
   assert.equal((html.match(/data-cell=/g)||[]).length,4);
   assert.match(comparisonList([data]),/0\/4/);
+  for(const view of [c=>comparisonGrid(c),c=>comparisonList([c])]){
+    assert.match(view(data),/data-delete-comparison="a+"\s*>/);
+    assert.match(view({...data,status:'running'}),/data-delete-comparison="a+" disabled/);
+  }
+});
+
+test('comparison drafts select new continuation paths and remember deselections',()=>{
+  const first='output/model/25.safetensors',final='output/model/final.safetensors';
+  const continued='output/continuation-1/model/final.safetensors';
+  const later='output/continuation-2/model/final.safetensors';
+  const paths=[first,final,continued,later];
+  assert.deepEqual(selectedCheckpoints(paths,{}),paths);
+  assert.deepEqual(selectedCheckpoints(paths,{checkpoints:[first]}),[first,continued,later]);
+  assert.deepEqual(selectedCheckpoints(paths,{checkpoints:[continued]}),[continued,later]);
+  const knownCheckpoints=[first,final,continued];
+  assert.deepEqual(selectedCheckpoints(paths,{knownCheckpoints,checkpoints:[first]}),[first,later]);
+  assert.deepEqual(selectedCheckpoints(paths,{knownCheckpoints,checkpoints:[]}),[later]);
+  assert.deepEqual(selectedCheckpoints([final],{knownCheckpoints,checkpoints:[first]}),[]);
 });
 
 test('backend controls preserve missing selections and escape provider/profile values',()=>{
@@ -294,6 +353,18 @@ test('person review controls remain available',()=>{
 });
 
 import {completedRun,resultsView,resultURL} from '../web/results.js';
+import {comparisonSizeSettings,comparisonSizeSummary} from '../web/comparison-size.js';
+test('comparison size payload preserves legacy dimensions and omits fixed workflow overrides',()=>{
+  const fields={aspect_ratio:{value:'16:9 (Widescreen)'},megapixels:{value:'1.5'},multiple:{value:'12'}};
+  assert.deepEqual(comparisonSizeSettings(fields),{aspect_ratio:'16:9 (Widescreen)',megapixels:1.5,multiple:12});
+  assert.deepEqual(comparisonSizeSettings(fields,{},false),{});
+  fields.aspect_ratio.value='';
+  assert.deepEqual(comparisonSizeSettings(fields),{});
+  fields.aspect_ratio.value='saved';
+  assert.deepEqual(comparisonSizeSettings(fields,{width:768,height:1024}),{width:768,height:1024});
+  assert.equal(comparisonSizeSummary({width:768,height:1024}),'768 × 1024');
+  assert.equal(comparisonSizeSummary({aspect_ratio:'3:2 (Photo)',megapixels:2,multiple:32}),'3:2 (Photo) · 2 MP · multiple 32');
+});
 test('completion navigation follows the viewed training run without interrupting editing',()=>{
   const previous=[{id:'run',kind:'train',status:'running'}],current=[{...previous[0],status:'complete'}];
   assert.equal(completedRun(previous,current,'dashboard','run'),'run');

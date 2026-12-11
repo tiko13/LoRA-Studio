@@ -1,7 +1,7 @@
 const providers={llamacpp:'Llama.cpp',ollama:'Ollama',koboldcpp:'KoboldCpp',openai:'OpenAI-compatible'};
 const row=(label,state,status,detail='')=>({label,state,status,detail});
 
-export function connectionStatus(snapshot,connection,settings={},error='') {
+export function connectionStatus(snapshot,connection,settings={},error='',update=null) {
   const llm=snapshot?.llm, ps=snapshot?.promptstudio;
   const dedicated=settings.caption_source&&settings.caption_source!=='connected';
   const reachable=llm?.reachable===true;
@@ -27,9 +27,17 @@ export function connectionStatus(snapshot,connection,settings={},error='') {
     : row('Vision support',failed?'offline':vision===true?'idle':vision===false?'offline':'checking',failed?'Unavailable':vision===true?'Supported':vision===false?'Not supported':'Unknown',
       failed?'Restore the LLM connection to check vision.':vision===true?'Image support reported by the selected backend.':vision===false?'Select a vision-capable model for captioning.':'Image support has not been confirmed.');
   rows.toolkit=row('AI Toolkit',connection?.backend?.available?'idle':connection?'offline':'checking',connection?.backend?.available?'Available':connection?'Needs setup':'Checking…',connection?.backend?.available?'Installation available. Model support is checked before training.':connection?.backend?.reason||'');
+  const job=update?.job, updating=['queued','running'].includes(job?.status);
+  if(updating) rows.toolkit=row('AI Toolkit','busy',job.phase||'Updating…',job.message);
+  else if(['failed','interrupted'].includes(job?.status)) rows.toolkit=row('AI Toolkit','attention',job.phase,job.message);
+  else if(update?.available) rows.toolkit=row('AI Toolkit','attention','Update available',update.message);
+  else if(job?.status==='complete'&&update?.status!=='unknown') rows.toolkit=row('AI Toolkit','idle','Update complete',job.message);
+  else if(update?.message) rows.toolkit.detail+=' '+update.message;
   const visible=Object.values(rows).filter(r=>!r.hidden);
-  const tone=visible.some(r=>r.state==='offline')?'offline':visible.some(r=>r.state==='busy')?'busy':visible.some(r=>r.state==='checking')?'checking':'idle';
-  return {rows,tone,summary:{offline:'Connections need attention',busy:'LLM is working',checking:'Some status is still unknown',idle:'Connections ready'}[tone]};
+  const tone=visible.some(r=>r.state==='offline')?'offline':visible.some(r=>r.state==='busy')?'busy':visible.some(r=>r.state==='attention')?'attention':visible.some(r=>r.state==='checking')?'checking':'idle';
+  let summary={offline:'Connections need attention',busy:updating?'AI Toolkit is updating':'LLM is working',attention:'AI Toolkit needs attention',checking:'Some status is still unknown',idle:'Connections ready'}[tone];
+  if(update?.available&&!updating) summary+=' · AI Toolkit update available';
+  return {rows,tone,summary};
 }
 
 export function startConnectionMonitor({api,getSettings,onChange}) {

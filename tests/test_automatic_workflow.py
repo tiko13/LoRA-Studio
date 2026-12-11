@@ -4,6 +4,7 @@ from unittest.mock import patch,MagicMock
 from studio.service import Service
 from studio.domain import normalize_project,intent_digest
 from studio.trainer import preflight
+from studio.dataset_status import dataset_status
 from tests.fixtures import fixture
 ROOT=Path(__file__).resolve().parents[1]/'internal-tests/artifacts/unit';ROOT.mkdir(parents=True,exist_ok=True)
 class AutomaticCase(unittest.TestCase):
@@ -49,6 +50,41 @@ class AutomaticCase(unittest.TestCase):
         self.infer.side_effect=ValueError('Synthetic inference failure')
         result=self.wait(self.service.automatic_train(self.project['id']))
         self.assertEqual(result['status'],'failed');self.launch.assert_not_called();self.export.assert_not_called()
+
+    def test_confirmed_legacy_captions_start_training_without_inference(self):
+        for kind, source in [('object', 'connected'), ('character', 'custom'), ('style', 'connected'), ('concept', 'custom')]:
+            with self.subTest(kind=kind, source=source):
+                # Each subcase launches a mocked trainer with its own fresh project.
+                project = self.service.store.save_project({'description': 'Synthetic target', 'trigger': 'shape', 'kind': kind})
+                image = self.service.import_image(project['id'], {'name': 'synthetic.png', 'data': base64.b64encode(fixture()).decode()})['image']
+                image.update(caption='shape beside a circle', caption_source=source, caption_formatter_version=0,
+                             object_target={'mode': 'full'}, observations='Synthetic saved observations.')
+                self.service.store.put_item('images', image)
+                self.service.update_image(image['id'], {'revision': image['revision'], 'reviewed': True})
+                self.assertFalse(self.service.store.item('images', image['id'])['manual'])
+                # The fixture exporter normally uses one directory per test.
+                if (self.root / 'bundle').exists():
+                    self.export.side_effect = lambda *args: self.root / 'bundle'
+                result = self.wait(self.service.automatic_train(project['id']))
+                self.assertEqual(result['status'], 'complete', result.get('error'))
+        self.infer.assert_not_called()
+        self.assertEqual(self.launch.call_count, 4)
+
+    def test_mixed_dataset_preserves_confirmed_caption_while_preparing_new_image(self):
+        image = self.service.store.item('images', self.image['id'])
+        image.update(caption='shape confirmed caption', caption_source='custom', caption_formatter_version=0)
+        self.service.store.put_item('images', image)
+        confirmed = self.service.update_image(image['id'], {'revision': image['revision'], 'reviewed': True})
+        from tests.test_preparation import png
+        fresh = self.service.import_image(self.project['id'], {'name': 'new.png', 'data': base64.b64encode(png()).decode()})['image']
+        fresh['object_target'] = {'mode': 'full'}
+        self.service.store.put_item('images', fresh)
+        result = self.wait(self.service.automatic_train(self.project['id']))
+        self.assertEqual(result['status'], 'complete', result.get('error'))
+        self.assertEqual(self.infer.call_count, 2)
+        saved = self.service.store.item('images', image['id'])
+        self.assertEqual(saved, confirmed)
+        self.launch.assert_called_once()
     def test_empty_person_description_reaches_mock_training_and_stays_empty(self):
         self.project = self.service.store.save_project({**self.project, 'kind': 'character', 'description': ''}, self.project['id'])
         self.infer.return_value = json.dumps({'caption': 'shape person standing beside a wall',
@@ -124,10 +160,30 @@ class AutomaticCase(unittest.TestCase):
         self.service.update_image(self.image['id'],{'revision':1,'caption':'shape manual'})
         result=self.wait(self.service.automatic_train(self.project['id']))
         self.assertEqual(result['status'],'failed');self.infer.assert_not_called();self.launch.assert_not_called()
-    def test_review_first_still_requires_caption_and_no_job_is_created(self):
+    def test_review_first_create_prepares_captions_but_preserves_review_gate(self):
         self.service.store.save_project({**self.project,'training_mode':'review'},self.project['id'])
-        with self.assertRaisesRegex(ValueError,'need captions'):self.service.automatic_train(self.project['id'])
-        self.assertEqual(self.service.store.items('jobs'),[])
+        result=self.wait(self.service.automatic_train(self.project['id']))
+        self.assertEqual(result['status'],'failed')
+        self.assertIn('warnings to review',result['error'])
+        self.infer.assert_called()
+        self.launch.assert_not_called()
+        self.assertTrue(self.service.dataset(self.project['id'])[0]['caption'])
+
+    def test_dataset_status_tracks_inclusion_caption_preparation_and_manual_review(self):
+        images=self.service.dataset(self.project['id'])
+        self.assertEqual(dataset_status(self.project,[])['state'],'empty')
+        self.assertEqual(dataset_status(self.project,[{**images[0],'included':False}])['state'],'empty')
+        self.assertEqual(dataset_status(self.project,images)['state'],'pending')
+        self.service.update_image(self.image['id'],{'revision':self.image['revision'],'caption':'shape beside a circle','reviewed':True})
+        images=self.service.dataset(self.project['id'])
+        self.assertEqual(dataset_status(self.project,images)['state'],'ready')
+        self.assertEqual(dataset_status(self.project,[{**images[0],'preparation_stale':True}])['state'],'attention')
+        self.assertEqual(dataset_status(self.project,[{**images[0],'caption':'wrong trigger'}])['state'],'attention')
+        with patch.object(self.service,'automatic_prepare',side_effect=AssertionError('Ready dataset must skip preparation')):
+            result=self.wait(self.service.automatic_train(self.project['id']))
+        self.assertEqual(result['status'],'complete',result.get('error'))
+        self.infer.assert_not_called()
+        self.launch.assert_called_once()
     def test_legacy_mode_and_validation(self):
         self.assertEqual(normalize_project({'id':'existing'})['training_mode'],'review')
         self.assertEqual(normalize_project({})['training_mode'],'automatic')

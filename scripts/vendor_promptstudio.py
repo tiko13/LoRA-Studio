@@ -50,6 +50,20 @@ from . import llm_coordinator as _llm_scheduling''', {
     name: f'def {name}():\n    return {{"localhost", "127.0.0.1", "::1"}}'
     for name in ('_allowed_kobold_hosts', '_allowed_ollama_hosts', '_allowed_llamacpp_hosts')
 })
+# Preserve the reviewed local delta observer when refreshing the provider subset.
+for before, after in [
+    ('def _post_llamacpp_chat(base_url, payload, timeout, response_hook=None, cancellation_check=None):',
+     'def _post_llamacpp_chat(base_url, payload, timeout, response_hook=None, cancellation_check=None, delta_hook=None):'),
+    ('            if isinstance(delta, dict):\n                content_received = False',
+     '            if isinstance(delta, dict):\n                if delta_hook is not None:\n                    delta_hook(delta)\n                content_received = False'),
+    ('    reasoning_budget_tokens=0,\n    response_schema=None,\n):',
+     '    reasoning_budget_tokens=0,\n    response_schema=None,\n    delta_hook=None,\n):'),
+    ('    result = _post_llamacpp_chat(\n        base_url,\n        payload,\n        timeout,',
+     '    result = _post_llamacpp_chat(\n        base_url,\n        payload,\n        timeout,\n        delta_hook=delta_hook,'),
+]:
+    if providers.count(before) != 1:
+        raise RuntimeError('Review the preparation delta hook against the changed upstream transport before vendoring.')
+    providers = providers.replace(before, after)
 (DEST / 'providers.py').write_text(providers, encoding='utf-8')
 enums = json.loads((SOURCE / 'web/js/prompt-studio/core/wire-contract-enums.json').read_text(encoding='utf-8'))
 runtime = subset('routes.py', [
@@ -100,6 +114,10 @@ ComfyUI routes, diffusion nodes, user profiles and local settings are excluded.
 LoRA Studio restricts provider hosts to loopback and binds runtime paths to
 its ignored data/llm folder. Its adapter supplies application lifecycle and UI.
 No runtime import from an installed Prompt Studio checkout is needed.
+
+Local adaptation: the llama.cpp SSE reader accepts an optional `delta_hook`
+and forwards reasoning/content deltas to LoRA Studio's temporary preparation
+cache. Payloads, completion validation and provider scheduling are unchanged.
 
 SHA-256 of source files used for this snapshot:
 

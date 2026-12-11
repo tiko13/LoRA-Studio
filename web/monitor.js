@@ -1,4 +1,5 @@
 import './image-preview.js';
+import {previewWorkflowDialog} from './preview-workflow-dialog.js';
 import {escapeHTML as h} from './domain.js';
 
 import {finite,ema,duration,number,bytes,chartSVG,metricsCSV,sampleIdentity} from './monitoring.js';
@@ -30,9 +31,13 @@ function renderCharts(){if(!snapshot)return;const limit=Number($('#range').value
 
 }
 
-function renderSamples(){if(!snapshot)return;const files=snapshot.samples.filter(f=>f.path.toLowerCase().endsWith('.jpg')&&!f.path.toLowerCase().endsWith('.jpg.jpg')),chosen=files.length?files:snapshot.samples;
-
-  const groups=new Map();for(const f of chosen){const identity=sampleIdentity(f.path);const key=identity.step===null?'Unlabelled':String(identity.step);if(!groups.has(key))groups.set(key,[]);groups.get(key).push({...f,...identity});}
+function renderSamples(){if(!snapshot)return;const groups=new Map();
+  for(const file of snapshot.samples){
+    const identity=sampleIdentity(file.path),key=identity.step===null?'Unlabelled':String(identity.step);
+    const method=file.path.split('/').at(-1).startsWith('ps-')?'Prompt Studio':'Training base';
+    if(!groups.has(key))groups.set(key,[]);
+    groups.get(key).push({...file,...identity,method});
+  }
 
   const keys=[...groups.keys()].sort((a,b)=>Number(a)-Number(b)),signature=keys.join(',');
 
@@ -42,13 +47,61 @@ function renderSamples(){if(!snapshot)return;const files=snapshot.samples.filter
 
   const renderKey=JSON.stringify([before,after]);if(renderKey===renderedSamples)return;renderedSamples=renderKey;
 
-  $('#sample-grid').innerHTML=after.length?after.map((f,i)=>{const previous=before.find(b=>b.index===f.index)||before[i],cfg=snapshot.config.config?.process?.[0]?.sample||{},spec=cfg.samples?.[f.index]||{};return `<article class="card sample-comparison"><h3>Preview ${h(String(f.index))}</h3><div class="sample-pair">${[previous,f].map((img,k)=>img?`<figure><a href="${fileURL(img.path)}" data-image-preview><img loading="lazy" src="${fileURL(img.path)}" alt="Training preview ${h(String(img.index))}, step ${h(String(img.step))}"></a><figcaption>${k?'Current comparison':'Reference'} · ${img.step===0?'baseline':`step ${h(String(img.step??'?'))}`}</figcaption></figure>`:'').join('')}</div><details><summary>Prompt & generation settings</summary><p class="muted">${h(spec.prompt||'Prompt unavailable')}<br>${spec.width||cfg.width||'—'} × ${spec.height||cfg.height||'—'} · ${cfg.sample_steps||'—'} denoising steps · base seed ${cfg.seed??'—'}${cfg.walk_seed?' (walk seed)':''} · guidance ${cfg.guidance_scale??'—'}</p></details></article>`;}).join(''):'<div class="card muted">No previews saved yet. Baseline and checkpoint previews appear here automatically.</div>';
+  $('#sample-grid').innerHTML=after.length?after.map(f=>{const previous=before.find(b=>b.index===f.index&&b.method===f.method),cfg=snapshot.config.config?.process?.[0]?.sample||{},spec=cfg.samples?.[f.index]||{};return `<article class="card sample-comparison"><h3>${f.method} · Preview ${h(String(typeof f.index==='number'?f.index+1:f.index))}</h3><div class="sample-pair">${[previous,f].map((img,k)=>img?`<figure><a href="${fileURL(img.path)}" data-image-preview><img loading="lazy" src="${fileURL(img.path)}" alt="Training preview ${h(String(img.index))}, step ${h(String(img.step))}"></a><figcaption>${k?'Current comparison':'Reference'} · ${img.step===0?'baseline':`step ${h(String(img.step??'?'))}`}</figcaption></figure>`:'').join('')}</div><details><summary>Prompt & generation settings</summary><p class="muted">${h(spec.prompt||'Prompt unavailable')}<br>${f.method==='Prompt Studio'?`Workflow settings · base seed ${cfg.seed??'—'}`:`${spec.width||cfg.width||'—'} × ${spec.height||cfg.height||'—'} · ${cfg.sample_steps||'—'} denoising steps · base seed ${cfg.seed??'—'}${cfg.walk_seed?' (walk seed)':''} · guidance ${cfg.guidance_scale??'—'}`}</p></details></article>`;}).join(''):'<div class="card muted">No previews saved yet. Baseline and checkpoint previews appear here automatically.</div>';
 
 }
 
 function renderLog(){if(!snapshot)return;const filter=$('#log-filter').value.toLowerCase();const el=$('#log'),scroll=el.scrollTop;el.textContent=filter?snapshot.log_tail.split('\n').filter(l=>l.toLowerCase().includes(filter)).join('\n'):snapshot.log_tail||'Waiting for trainer output…';el.scrollTop=$('#follow-log').checked?el.scrollHeight:scroll;}
 
-function render(d){snapshot=d;const j=d.job,latest=d.latest||{},process=d.config.config?.process?.[0]||{};
+let savingPreviews=false;
+function renderPreviewControls(data){
+  const controls=data.preview_controls, panel=$('#preview-controls');
+  panel.hidden=!controls?.revision||!['running','pausing'].includes(data.status);
+  if(panel.hidden)return;
+  panel.disabled=savingPreviews;
+  if(savingPreviews)return;
+  $('#sample-toolkit').checked=controls.toolkit;
+  $('#sample-workflow').checked=controls.workflow;
+  $('#sample-workflow').disabled=!data.workflow_available&&!controls.workflow;
+  $('#workflow-settings').disabled=!data.workflow_available;
+  $('#toolkit-label').textContent=data.config.config?.process?.[0]?.model?.arch==='krea2'?'RAW (AI Toolkit)':'Training base (AI Toolkit)';
+}
+async function savePreviewControls(revision,changes){
+  savingPreviews=true;
+  renderPreviewControls(snapshot);
+  try{
+    const saved=await api('/jobs/'+encodeURIComponent(jobId)+'/preview-controls',{revision,...changes});
+    snapshot.preview_controls=saved;
+    toast('Sampling settings saved for the next preview.');
+  }finally{
+    savingPreviews=false;
+    renderPreviewControls(snapshot);
+    await refresh();
+  }
+}
+function configureWorkflow(enable=false){
+  const controls=snapshot.preview_controls;
+  return previewWorkflowDialog({
+    settings:controls.settings,
+    load:()=>api('/jobs/'+encodeURIComponent(jobId)+'/preview-workflows'),
+    save:settings=>savePreviewControls(controls.revision,enable?{settings,workflow:true}:{settings})
+  });
+}
+$('#workflow-settings').onclick=()=>configureWorkflow();
+$('#sample-toolkit').onchange=event=>savePreviewControls(snapshot.preview_controls.revision,{toolkit:event.target.checked}).catch(e=>toast(e.message));
+$('#sample-workflow').onchange=event=>{
+  const controls=snapshot.preview_controls,enabled=event.target.checked;
+  if(enabled&&!controls.settings.workflow){
+    event.target.checked=false;
+    return configureWorkflow(true);
+  }
+  return savePreviewControls(controls.revision,{workflow:enabled}).catch(e=>toast(e.message));
+};
+
+function render(d){
+  if(snapshot?.job.id===d.job.id&&snapshot.preview_controls?.revision>d.preview_controls?.revision)
+    d.preview_controls=snapshot.preview_controls;
+  snapshot=d;const j=d.job,latest=d.latest||{},process=d.config.config?.process?.[0]||{};
 
   $('#run-title').textContent=j.snapshot?.name||'Training run';$('#run-subtitle').textContent=`${j.snapshot?.model||process.model?.arch||'Model'} · Started ${new Date(j.created*1000).toLocaleString()}${j.reconnected?' · Reconnected after Studio restart':''}`;
 
@@ -60,6 +113,8 @@ function render(d){snapshot=d;const j=d.job,latest=d.latest||{},process=d.config
 
   $('#progress').value=d.progress;$('#phase').textContent=['running','pausing','queued'].includes(d.status)?d.phase:d.status;
 
+  renderPreviewControls(d);
+  const samplingDisabled=d.preview_controls?.revision?!(d.preview_controls.toolkit||d.preview_controls.workflow):process.train?.disable_sampling;
   const controls=[['pause','Pause & save'],['resume','Resume checkpoint'],['save','Save checkpoint now'],['sample','Generate previews'],['cancel','Cancel run']];
 
   $('#controls').innerHTML=controls.map(([key,label])=>`<button data-control="${key}" ${!d.capabilities[key]||busy?'disabled':''} class="${key==='cancel'?'danger quiet':key==='resume'?'primary':''}">${label}</button>`).join('')+(d.status==='pausing'&&!d.control.stop_sent?'<button data-control="continue">Withdraw pause request</button>':'');
@@ -69,7 +124,12 @@ function render(d){snapshot=d;const j=d.job,latest=d.latest||{},process=d.config
   $('#extension-form button').disabled=busy||!d.capabilities.extend;
   renderExtension();
 
-  $('#stats').innerHTML=stat('Training loss',number(latest.loss,5),'Latest reported step')+stat('Learning rate',finite(latest.lr)?latest.lr.toExponential(2):'—',process.train?.optimizer||'')+stat('Step duration',finite(latest.seconds_per_step)?number(latest.seconds_per_step,2)+' s':'—','Trainer rolling estimate')+stat('ETA',duration(d.eta_seconds),'Excludes future sampling / saving overhead')+stat('Wall time',duration(d.wall_seconds),'Includes startup and pauses')+stat('Last checkpoint',d.saved_step===null?'None':`Step ${d.saved_step}`,`${d.checkpoints.length} retained`)+stat('Checkpoint interval',`${process.save?.save_every??'—'} steps`,`Keep ${process.save?.max_step_saves_to_keep??'—'} checkpoints`)+stat('Preview interval',process.train?.disable_sampling?'Disabled':`${process.sample?.sample_every??'—'} steps`,`${process.sample?.sample_steps??'—'} denoising steps / image`)+stat('Next checkpoint',d.step<d.total?Math.min(d.total,(Math.floor(d.step/(process.save?.save_every||250))+1)*(process.save?.save_every||250)):'Finished')+stat('Next previews',process.train?.disable_sampling?'Disabled':d.step<d.total?Math.min(d.total,(Math.floor(d.step/(process.sample?.sample_every||250))+1)*(process.sample?.sample_every||250)):'Finished');
+  $('#lr-note').textContent = process.train?.optimizer === 'prodigy'
+    ? `Toolkit reports its estimated step size times the configured multiplier (${process.train.lr}).`
+    : process.train?.optimizer === 'automagic3'
+      ? `Toolkit reports the average adapted rate. Starting rate: ${process.train.lr}.`
+      : '';
+  $('#stats').innerHTML=stat('Training loss',number(latest.loss,5),'Latest reported step')+stat('Learning rate',finite(latest.lr)?latest.lr.toExponential(2):'—',process.train?.optimizer||'')+stat('Step duration',finite(latest.seconds_per_step)?number(latest.seconds_per_step,2)+' s':'—','Trainer rolling estimate')+stat('ETA',duration(d.eta_seconds),'Excludes future sampling / saving overhead')+stat('Wall time',duration(d.wall_seconds),'Includes startup and pauses')+stat('Last checkpoint',d.saved_step===null?'None':`Step ${d.saved_step}`,`${d.checkpoints.length} retained`)+stat('Checkpoint interval',`${process.save?.save_every??'—'} steps`,`Keep ${process.save?.max_step_saves_to_keep??'—'} checkpoints`)+stat('Preview interval',samplingDisabled?'Disabled':`${process.sample?.sample_every??'—'} steps`,`${process.sample?.sample_steps??'—'} denoising steps / image`)+stat('Next checkpoint',d.step<d.total?Math.min(d.total,(Math.floor(d.step/(process.save?.save_every||250))+1)*(process.save?.save_every||250)):'Finished')+stat('Next previews',samplingDisabled?'Disabled':d.step<d.total?Math.min(d.total,(Math.floor(d.step/(process.sample?.sample_every||250))+1)*(process.sample?.sample_every||250)):'Finished');
 
   $('#notices').innerHTML=(j.error?`<div class="note error">${h(j.error)}</div>`:'')+(d.invalid_values?`<div class="note warning">${d.invalid_values} non-finite metric reports detected. Inspect the log.</div>`:'')+(d.hardware.monitor_error?`<div class="note warning">Monitoring: ${h(d.hardware.monitor_error)}</div>`:'')+(d.log_updated&&Date.now()/1000-d.log_updated>120&&d.status==='running'?'<div class="note warning">No new log output for over two minutes. The trainer may be busy loading, saving, or stalled; this is not a failure diagnosis.</div>':'');
 

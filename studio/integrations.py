@@ -6,6 +6,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from .preparation_progress import begin_request, finish_response
 
 PS = "/promptstudio/prompt-studio"
 PROVIDER_KEYS = {"llm_provider", "kobold_url", "ollama_url", "ollama_model", "llamacpp_url", "llamacpp_model",
@@ -50,8 +51,26 @@ def request(url, payload=None, timeout=15, raw=None, content_type=None, accept_t
         raise RuntimeError("Local service is unreachable or timed out. Check that it is running.") from exc
 
 class PromptStudio:
-    def __init__(self, url):
+    def __init__(self, url, thinking_mode=None):
         self.url = local_url(url)
+        self.thinking_mode = thinking_mode
+        self.thinking_profile = None
+
+    def profile(self, settings):
+        if settings.get('llm_provider') == 'llamacpp':
+            selected = settings.get('llamacpp_config_profile')
+            if selected:
+                result = request(self.url + PS + '/llamacpp/config-profiles',
+                                 {'action': 'list', 'llamacpp_config_profile': selected}, timeout=8)
+                if result.get('selected_profile') != selected:
+                    raise ValueError('The active Prompt Studio config profile is missing. Select and save a profile in Prompt Studio.')
+                return result['llm_profile']
+            if isinstance(settings.get('llamacpp_generation_settings'), dict):
+                return settings['llamacpp_generation_settings']
+        # Other providers keep profile definitions in browser storage. Only the
+        # active chat's saved mode is exposed by their current API.
+        mode = settings.get('thinking_mode') or 'Disabled'
+        return {'thinking_mode': mode, 'thinking_modes': [mode]}
     def connection(self, summary=None):
         if summary is None:
             summary = request(self.url + PS + "/chats?summaries=1&limit=1", timeout=8)
@@ -63,6 +82,10 @@ class PromptStudio:
         filtered = {k: v for k, v in settings.items() if k in PROVIDER_KEYS}
         if not filtered.get("llm_provider"):
             raise ValueError("The active Prompt Studio chat has no saved LLM connection")
+        if self.thinking_mode is not None:
+            from .llm import selected_thinking
+            self.thinking_profile = self.profile(settings)
+            filtered['thinking_mode'] = selected_thinking(self.thinking_profile, self.thinking_mode)
         return filtered
     def inspect(self):
         connection = self.connection()
@@ -77,20 +100,22 @@ class PromptStudio:
         return request(self.url + PS + "/import-image", raw=raw,
                        content_type="multipart/form-data; boundary=" + boundary, timeout=45)["image"]
     def caption(self, instruction, data, filename, connection, *, temperature=0.1, max_tokens=1800):
+        begin_request()
         image = self.upload(data, filename)
-        result = request(self.url + PS + "/chat", {**connection, "thinking_mode": "Disabled",
+        result = request(self.url + PS + "/chat", {**connection, "thinking_mode": connection.get('thinking_mode', 'Disabled'),
             "temperature": temperature, "max_response_tokens": max_tokens, "request_timeout": 300,
             "messages": [{"role": "user", "text": instruction, "images": [image]}]}, timeout=330)
         if result.get("warning"):
             raise ValueError("Prompt Studio reported an incomplete response; the caption was not saved")
-        return result.get("message", "")
+        return finish_response(result.get("message", ""))
     def text(self, instruction, connection):
-        result = request(self.url + PS + "/chat", {**connection, "thinking_mode": "Disabled",
+        begin_request()
+        result = request(self.url + PS + "/chat", {**connection, "thinking_mode": connection.get('thinking_mode', 'Disabled'),
             "temperature": 0, "max_response_tokens": 3000, "request_timeout": 300,
             "messages": [{"role": "user", "text": instruction}]}, timeout=330)
         if result.get("warning"):
             raise ValueError("Prompt Studio returned an incomplete text response; the caption was not saved")
-        return result.get("message", "")
+        return finish_response(result.get("message", ""))
     def free_generation_memory(self, purpose="training"):
         queue = request(self.url + "/queue")
         jobs = request(self.url + "/promptstudio/jobs")
@@ -105,6 +130,7 @@ def standalone_caption(settings, instruction, data, mime, *, temperature=0.1, ma
         from .llm import backend
         return backend(settings).generate(settings, instruction, data, mime, temperature=temperature, max_tokens=max_tokens, system=system)
     base = local_url(settings["llm_url"])
+    begin_request()
     if not settings.get("llm_model"):
         raise ValueError("Choose a local vision model in Connections")
     content = [{"type": "text", "text": instruction}]
@@ -118,6 +144,6 @@ def standalone_caption(settings, instruction, data, mime, *, temperature=0.1, ma
         choice = response["choices"][0]
         if choice.get("finish_reason") == "length":
             raise ValueError("The caption exceeded the response limit; no caption was saved")
-        return choice["message"]["content"]
+        return finish_response(choice["message"]["content"])
     except (KeyError, IndexError, TypeError):
         raise ValueError("The endpoint did not return an OpenAI-compatible completion")

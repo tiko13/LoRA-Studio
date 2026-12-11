@@ -44,6 +44,24 @@ class PreviewCase(unittest.TestCase):
         with patch('studio.sample_prompts.standalone_caption', return_value=json.dumps(copied)):
             self.assertEqual(prompts.generate(self.p, self.images, self.settings)['source'], 'rules')
 
+    def test_optimizer_comparison_freezes_matched_controls_without_inference(self):
+        for kind in ('object', 'character', 'concept', 'style'):
+            project = normalize_project({**self.p, 'kind': kind, 'sample_prompt_mode': 'optimizer_check',
+                                         'sample_prompts': 'custom draft retained'})
+            with patch('studio.sample_prompts.generate') as generate:
+                suite = self.service.resolve_preview_suite(project, self.images, self.settings)
+                generate.assert_not_called()
+            config = config_for({**project, '_preview_suite': suite}, 'dataset', 'output', 'test')
+            process = config['config']['process'][0]
+            familiar, changed, control = process['sample']['samples']
+            self.assertIn('shape', familiar['prompt'])
+            self.assertEqual(changed['prompt'], 'shape, ' + control['prompt'])
+            self.assertNotIn('shape', control['prompt'])
+            self.assertEqual((changed['width'], changed['height']), (control['width'], control['height']))
+            self.assertEqual(process['training_seed'], process['sample']['seed'])
+            self.assertFalse(process['sample']['walk_seed'])
+            self.assertEqual(project['sample_prompts'], 'custom draft retained')
+
     def test_type_fallback_and_keep_rules(self):
         for kind in ('character', 'object', 'style', 'concept'):
             p = normalize_project({'kind': kind, 'trigger': 'target'})

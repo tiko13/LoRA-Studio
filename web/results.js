@@ -10,7 +10,7 @@ export function completedRun(previous,current,tab,selected){
     previous.some(p=>p.id===j.id&&['queued','running'].includes(p.status)))?.id||null;
 }
 function previews(job,images){
-  return `<div class="result-previews">${images.map(p=>`<figure><a href="${resultURL(job,p.path)}" data-image-preview aria-label="Enlarge preview ${h(p.index===null?p.name:String(p.index+1))}"><img src="${resultURL(job,p.path)}" loading="lazy" alt="${p.step===0?'Baseline':p.step===null?'Unmatched preview':`Step ${p.step}`} · ${h(p.index===null?p.name:`preview ${p.index+1}`)}"></a><figcaption>${p.step===0?'Baseline':p.step===null?'Unknown step':`Step ${p.step.toLocaleString()}`} · ${h(p.index===null?p.name:`Preview ${p.index+1}`)}</figcaption>${p.prompt?`<details><summary>Preview prompt</summary><p>${h(p.prompt)}</p></details>`:''}</figure>`).join('')}</div>`;
+  return `<div class="result-previews">${images.map(p=>`<figure><a href="${resultURL(job,p.path)}" data-image-preview aria-label="Enlarge preview ${h(p.index===null?p.name:String(p.index+1))}"><img src="${resultURL(job,p.path)}" loading="lazy" alt="${p.step===0?'Baseline':p.step===null?'Unmatched preview':`Step ${p.step}`} · ${h(p.index===null?p.name:`preview ${p.index+1}`)}"></a><figcaption>${p.name?.startsWith('ps-')?'Prompt Studio':'Training base'} · ${p.step===0?'Baseline':p.step===null?'Unknown step':`Step ${p.step.toLocaleString()}`} · ${h(p.index===null?p.name:`Preview ${p.index+1}`)}</figcaption>${p.prompt?`<details><summary>Preview prompt</summary><p>${h(p.prompt)}</p></details>`:''}</figure>`).join('')}</div>`;
 }
 export function resultsView(jobs,selected,data,error=''){
   const runs=jobs.filter(j=>j.kind==='train').sort((a,b)=>b.created-a.created);

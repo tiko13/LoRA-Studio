@@ -6,6 +6,8 @@ A local workspace for intent-aware dataset captioning and AI Toolkit training. T
 
 Dataset thumbnails, prepared images, training previews and checkpoint comparisons open in an in-window image popup. Click outside the image, press Escape or use the close button to dismiss it. Use **Review image** on a dataset card to edit captions and preparation.
 
+The workspace fits the browser height, keeping navigation visible while long pages scroll inside the content area. Dashboard uses its own scrollbar for training details.
+
 ## Start
 
 Open the status dot at the top right and choose **Restart LoRA Studio** to reload the server in the existing console. Studio saves pending project changes first and reconnects without reloading the page, preserving open forms. Restart waits until jobs, comparisons and installation work are finished; resolve any interrupted training run first. After installing this feature, start Studio once from its launcher to enable the new endpoint. Refresh the browser separately when you want to load updated interface code.
@@ -28,11 +30,12 @@ The top-right status dot opens connection details for the vision provider and AI
 
 1. **Base info:** choose the LoRA type and base model, name it, and optionally describe the target. New projects receive an editable trigger automatically, shown beside the LoRA name. Keep/change attributes and extra rules are under **Optional · learning rules**.
 2. **Dataset:** import PNG, JPEG, or WebP images. Square tiles show the whole image; duplicates are skipped. Continue to Create, or open an image to edit its caption, crop, inclusion or review overrides. Preparation, person counts, captioning and coverage controls are under the optional section.
+   Once every image has a caption, a green **Approve all** button appears beside **Continue to Create** in Dataset. It approves all saved captions together, including excluded images, without changing caption text or image inclusion. Individual visual-check and advisory overrides remain separate. Locked runs cannot be changed.
 3. **Create:** click **Create LoRA**. Automatic mode prepares missing or stale automatic captions, generates target-aware preview prompts, freezes the run and launches AI Toolkit. Manual captions and overrides remain preserved. Blocking errors are always shown. Presets, custom prompts, hyperparameters, review-first mode, prepare-only actions and export are optional controls.
 
 An empty learning-target description uses a backend default for the selected LoRA type; the field stays empty and displays the default as a hint. Person / character learns likeness by default, while clothing or visible state of undress, pose, expression, hairstyle, accessories, background, lighting and framing remain changeable. Object learns the main object’s appearance; Style learns visual treatment; Action / concept follows the selected concept family. Explicit descriptions replace this fallback, and Keep/Change choices remain in effect. Ambiguous objects still require a hint or manual selection. These rules guide captions; dataset variety is still needed to avoid learning unwanted context.
 
-**Dashboard** remains a top tab for training progress, checkpoints, test generations and pause/resume/cancel. **Runs & activity** is available from Create and Dashboard. The first training run may download model components; access and authentication belong to the AI Toolkit environment.
+**Dashboard** remains a top tab for training progress, checkpoints, test generations and pause/resume/cancel. **Runs & activity** is always available as a top tab. Preparation, captions, checks, preview-prompt generation, export and training show active progress in the sidebar; click a card to return to its project. The first training run may download model components; access and authentication belong to the AI Toolkit environment.
 
 Preparation becomes permanently read-only when the trainer reports its first optimization step (the first loss can appear at counter 0). Base info, images, captions, preparation overrides, preview prompts, public metadata and training settings stay fixed after pause, cancellation, failure or completion. Frozen inputs are also held during the launch handoff; a failure before any optimization step releases that temporary hold. Existing runs with recorded training progress acquire the same persistent lock when loaded by the server.
 
@@ -46,7 +49,7 @@ Automatic preview prompts use the target type, keep/change rules and a bounded s
 
 Preview prompts are cached per learning intent and dataset revision, editable under Create's optional controls, and frozen with each run for checkpoint comparison. Switching automatic/custom preserves custom text; replacements retain restorable history. New generated prompts do not alter an existing run or its resume configuration.
 
-The current model catalog includes **Krea 2 Raw**, **Qwen Image 2.1**, **FLUX.1 Dev**, and **SDXL**. Installed architecture discovery gates training. This is an extensible adapter, not a claim that every architecture or hardware configuration has been trained and validated.
+The current model catalog includes **Krea 2 Raw**, **Qwen Image 2.1**, **MOSS Image Base/SFT**, **FLUX.1 Dev**, and **SDXL**. Installed architecture discovery gates training. This is an extensible adapter, not a claim that every architecture or hardware configuration has been trained and validated.
 
 ## Optional Prompt Studio connection
 
@@ -64,11 +67,13 @@ Under **Dataset → Reprocess caption text**, **Reprocess saved observations** r
 
 **Automatic · prepare and train** provides the short workflow: define the subject, upload images, click **Train**. It prepares missing or outdated automatic captions, runs final preflight, freezes the dataset and starts the maintained training backend in one cancellable job. Caption and visual-check warnings remain advisory in this mode; captions are not falsely marked human-reviewed. Invalid configuration, missing triggers, unreadable images, inference failures and stale manual captions still stop launch. Edits during preparation abort launch while preserving completed work. New projects default to Automatic; existing projects retain Review first until changed.
 
-To stop at dataset preparation, open **Prepare without training → Prepare dataset only**. This uses the same automatic caption preparation and immutable export path, then stops before the trainer launch. It preserves manual captions and overrides, leaves automatic captions as drafts, and exports the current starter configuration for inspection. The API equivalent is `POST /api/projects/{id}/prepare`; this endpoint never starts training. A complete preparation job means files were prepared successfully, not that model-generated captions were independently verified or training settings were optimized.
+The Create tab shows dataset readiness beside the actions: **red — No dataset yet** disables both buttons until at least one image is included; **yellow — Dataset needs preparation** means either button prepares missing or outdated captions first; **green — Dataset ready** means Create LoRA reuses the current dataset and proceeds directly to training setup. Prepare dataset never starts training. The note also shows how many included images are ready. Manual-caption issues and review-first findings remain yellow with a review message; other configuration blockers are listed separately. Review-first Create now prepares missing captions before applying its existing review checks.
+
+To stop at dataset preparation, click **Prepare dataset** to the left of **Create LoRA** in the **Create** tab. This secondary button checks the dataset and prepares missing or outdated automatic captions without starting training. The existing **Prepare without training → Prepare dataset only** action remains available in the optional controls. This uses the same automatic caption preparation and immutable export path, then stops before the trainer launch. It preserves manual captions and overrides, leaves automatic captions as drafts, and exports the current starter configuration for inspection. The API equivalent is `POST /api/projects/{id}/prepare`; this endpoint never starts training. A complete preparation job means files were prepared successfully, not that model-generated captions were independently verified or training settings were optimized.
 
 Automatic preparation also refreshes outdated dedicated-captioner text from its saved observations when the crop remains current. Text validation rejects common lettering leaks and individual additions, changed relationships or lost qualifiers that do not match the cited source phrases. In image review, **Caption evidence** shows accepted phrases, their supporting observations and any omitted text-editor claims. A correct extraction can still repeat a visual-model error, including incorrect laterality or anatomy; text-only processing cannot settle that. Matching is deliberately conservative and can omit valid paraphrases, so omission warnings need review. The default remains one visual observation pass plus bounded text processing; additional visual checks are optional. One dataset is regression evidence, not a general caption-accuracy benchmark. Factual review flags remain overridable and separate from successful file preparation.
 
-**Review first** keeps caption warnings and unresolved visual findings in preflight. In Dataset, filter to **Needs attention** or **Unreviewed drafts**, open an image, edit its caption or inclusion, and use **Save & next**. **Keep this caption despite the visual-check findings** is an explicit override tied to that particular result. It is invalidated by a new check; caption, crop or learning-rule changes make earlier evidence outdated. Manual captions, original observations and review history are preserved.
+**Review first** keeps caption warnings and unresolved visual findings in preflight. In Dataset, filter to **Needs attention** or **Unreviewed drafts**, open an image, edit its caption or inclusion, and use the highlighted **Confirm and next** to save, mark the caption reviewed against the current training image and rules, and open the next entry. **Save & next** saves without automatically confirming. Dataset thumbnails show saved crops and content masks; unmodified images retain their originals. Confirmed, current captions are reused when starting training, including after automatic caption-format updates. Changed crops or learning rules still require preparation or renewed review. **Keep this caption despite the visual-check findings** is an explicit override tied to that particular result. It is invalidated by a new check; caption, crop or learning-rule changes make earlier evidence outdated. Manual captions, original observations and review history are preserved.
 
 **Ask a focused visual question** is an optional check through the connected vision LLM (Prompt Studio or a standalone image-capable endpoint). Select categories and optionally ask one precise question. The model reports supported, contradicted, missing or uncertain evidence alongside the prepared image. These are fallible suggestions: agreement is not approval, earlier review concerns are not cleared by model agreement, and checks never silently rewrite captions, count overrides or inclusion. The check is not a mandatory stage in Automatic mode. Save caption/crop edits first; cancelled, malformed or conflicting results preserve the previous review.
 
@@ -79,6 +84,7 @@ Custom mode accepts another locally hosted, image-capable OpenAI-compatible endp
 ### LLM connection
 
 - **Use Prompt Studio backend (recommended)** reuses the active chat's saved provider and shared scheduling. Requests do not add chat messages. Uploaded image references remain in Prompt Studio's own image storage.
+- **Thinking** is a separate control in Backend settings for both connected and standalone backends. **Use profile default** follows the profile; an explicit choice is saved in LoRA Studio and applies to image and text requests without changing Prompt Studio. Llama.cpp choices come from the selected config profile, including instruct modes. Other Prompt Studio providers currently expose only their active chat's saved mode. **Refresh Thinking modes** reloads available values. If a changed profile no longer supports a saved choice, select a supported mode or the profile default before generating; the saved choice is preserved.
 - **Check ComfyUI & Manager** detects the configured local installation. When Manager is available and Prompt Studio is missing, an installation panel explains the download and dependency changes before **Install Prompt Studio via Manager** submits the official repository. Installation requires an idle ComfyUI queue and Manager. LoRA Studio never changes Manager's security policy or restarts ComfyUI. A timeout/restart leaves a recovery message; inspect Manager's console before retrying. Manual installation instructions are always available.
 - **Use standalone backend** offers **Llama.cpp**, **Ollama** and **KoboldCpp**, using the copied native provider protocols, streaming, capability checks, reasoning/context handling and endpoint scheduling. Backend selection is explicit. Previously saved Automatic and generic OpenAI-compatible connections remain supported without silently migrating their model choices.
 - Standalone retains each provider's endpoint, model, thinking/instruct modes, separate thinking sampler, response budget, seed, stop sequences and timeout. Named LLM profiles are saved locally and can be reused across providers. Only enable modes supported by the selected model. Hidden provider values survive switching.
@@ -102,6 +108,8 @@ Saved Concept observations can be reprocessed without another image call. Manual
 ## Persistence and reproducibility
 
 `data/studio.sqlite3` stores projects, caption history, settings and jobs. Imported images live in `data/images/`. Each run freezes included originals in `data/runs/<id>/originals/`, prepared PNGs and captions in `dataset/`, and its configuration and geometry manifest. Preview, captioning and export share the same server-side renderer. Later edits do not affect that snapshot. Export bundles contain prepared images and relative dataset/output paths. Browser image-review drafts survive errors and conflicts; restore them against the latest revision and review before saving.
+
+Each LoRA remembers its selected screen, dataset filter, selected run, expanded options and content scroll position in this browser. Switching projects or screens does not stop background work. Returning reloads the saved job progress, including completion or failure while you were away. Older running servers also support this UI recovery without a restart. Unsaved Settings form edits remain available when reopening Settings in the same browser tab.
 
 Project writes use revision checks. Browser drafts survive reloads and require an explicit restore/discard choice. Manual caption changes require review against the current rules. After a server restart, Studio reconnects to surviving trainers using their executable and OS creation marker; older runs require an exact frozen-config command match. The dashboard resumes monitoring and AI Toolkit controls without launching another trainer. Completion while disconnected requires the backend's completed status and a readable final LoRA at the planned step. Saved checkpoints and previews populate Results for existing runs too. Unverifiable processes and jobs interrupted before trainer launch remain explicitly interrupted. Restart only the Studio server, not its process tree or the computer; those stop the trainer too. Caption/preparation jobs do not reconnect.
 
@@ -135,7 +143,7 @@ The selected category controls the connected vision prompt, JoyCaption/custom-mo
 
 Coverage suggestions are fallible model output, not automatic recognition scores. Unknown, partial or narrow coverage produces advisories, never automatic exclusion or a training block. Optional visual checks inspect the selected category and respect intentional KEEP omissions. Manual coverage corrections are stored separately per category and survive switching types. Crop changes expire automatic suggestions; corrections remain until edited. Earlier observations without category provenance need a new visual pass for non-person projects; use **Prepare captions** or **Prepare dataset only**. Manual captions remain preserved and require explicit review if their learning policy changed.
 
-Model guidance covers Krea 2 Raw, Qwen Image 2.1, FLUX.1 Dev and SDXL. Geometry, prepared PNG/caption pairs, caption order and frozen run snapshots remain shared. No category silently changes your resolution or hyperparameters. See [category and model guidance](category-guidance.md) for official and community sources, implementation decisions and validation limits.
+Model guidance covers Krea 2 Raw, Qwen Image 2.1, MOSS Image Base/SFT, FLUX.1 Dev and SDXL. See [MOSS training](moss-training.md) for model requirements, starter settings and caption limitations. Geometry, prepared PNG/caption pairs, caption order and frozen run snapshots remain shared. No category silently changes your resolution or hyperparameters. See [category and model guidance](category-guidance.md) for official and community sources, implementation decisions and validation limits.
 
 ### Object selection and preparation
 
@@ -163,7 +171,17 @@ Caption preparation, import, editable starter settings, immutable export, traine
 
 Automatic dataset generation, semantic dataset curation, quality scoring, additional trainer adapters and automatic hyperparameter tuning are future work. With no source dataset, begin by collecting suitable images. Starter defaults are not hardware sizing or quality guarantees. Config parsing and a live vision request do not establish training quality; validate a real run on your own dataset.
 
-Advanced training settings offer AdamW8Bit (the existing default) or AI Toolkit's experimental Automagic3. Automagic3 uses the selected learning rate as its initial value and adapts it during training; the adapter uses sigmoid timesteps, weight decay 0.0001, batch size 1 and gradient accumulation 1. These are selectable working settings, not an automatic quality optimum. Optimizer selection is saved with the project and each immutable run.
+### Comparing optimizers
+
+Open **Create → Optional → Adjust training settings**. AdamW8Bit remains the default. Automagic3 treats the learning rate as its starting value. Prodigy estimates a step size during training and scales it by a separate multiplier, initially **1.0**. Switching to Prodigy preserves the ordinary learning rate for switching back. Projects and presets retain both fields. The frozen Toolkit configuration stores the active value in `train.lr`. The monitor and its CSV use the rate Toolkit actually reports for each step, rounded by the trainer.
+
+Krea 2 offers sigmoid and linear timestep sampling independently of optimizer. Sigmoid matches the installed Toolkit default and the previous Automagic3 setting. MOSS keeps its own shift/sigmoid setting under **MOSS training**. A blank weight decay uses the optimizer default (AdamW8Bit 0.01, Studio Automagic3 0.0001, Prodigy 0). Enter an explicit value on both runs to hold decay constant.
+
+For a Krea 2 subject that underfits at **0.0001**, compare AdamW8Bit at **0.0003** with the same rank, dataset and step budget. The Diffusers example uses the higher rate at rank 32. Evaluate the saved adapters on the same Turbo workflow. [Krea 2 training example](https://github.com/huggingface/diffusers/blob/main/examples/dreambooth/README_krea2.md).
+
+Select **Training preview prompts → Optimizer comparison** before starting the first run. Studio builds a familiar scene and a changed scene from its category rules, then repeats the changed scene without the trigger at the same seed and dimensions. This mode also passes the project seed to Toolkit for training initialization. GPU kernels and resumed jobs can still differ. Use **Copy to new run** to retain the preparation, then change one optimizer or rate. Compare elapsed time to the first saved checkpoint that learns the target, follows the changed prompt, and leaves the target out of the untriggered scene. Review the actual prompt texts before training, especially for custom rules.
+
+**External CAME style trial.** In Fizgig, choose the matching Krea 2 or MOSS checkpoint and its Style preset. Test CAME at a fixed **0.00005** with adaptive LR off. Duplicate the run inside Fizgig with AdamW8Bit at the same fixed rate. Match rank/alpha, timestep sampling, decay, image resolution, crops, captions, seed, batch size and checkpoint cadence. Include unfamiliar subjects in the evaluation prompts and compare style transfer and subject fidelity at the same steps. Fizgig reported papercut-style transfer on MOSS by epoch 20 with eight images. Its published comparison used Muon. Studio's AI Toolkit adapter offers the three optimizers above. [Fizgig style experiment and settings](https://github.com/shootthesound/Fizgig/releases/tag/v9.9.0).
 
 Krea Raw weights can come from the original gated Krea repository or the public Comfy-Org BF16 repack, under the same Krea license. Both choices train Raw; the selected source is recorded in the frozen configuration. The original source is the built-in default; a saved model preset can select another source. Model files download on first use and require sufficient disk space and network access.
 
@@ -226,7 +244,7 @@ The installed AI Toolkit additionally writes `training_info` (JSON with actual `
 
 Open the **Dashboard** tab at the top of the workspace for live raw/EMA loss, learning rate, step timing and ETA; GPU memory, utilization, temperature, power, memory utilization and clock graphs; baseline/checkpoint image comparisons; checkpoint downloads; frozen configuration; logs and CSV/JSON exports. A clickable **LoRA in training** card on the left names the active project and shows the current step, total steps, percentage and progress bar while training runs. Progress refreshes every five seconds while the page is visible, using the same measurements as Dashboard. The project also receives a training badge. Preparation, queued and paused runs have distinct labels. Starting training opens Dashboard automatically; Runs can open older run dashboards. The selected project, tab and run survive a page refresh through the URL. Metrics come from the trainer's rounded log reports. Missing measurements stay blank. GPU measurements are device-wide, and their saved history begins when monitoring starts. Training loss is not validation loss or an automatic quality score.
 
-Under **Adjust training settings**, choose the checkpoint interval in steps, checkpoints to retain, preview interval, denoising steps, preview shapes and prompts. Defaults save and generate previews every 250 steps, retain eight step checkpoints, and use 30 denoising steps (40 for Qwen). Set the preview interval to zero to disable automatic previews. The backend also saves final weights. Prompts and seeds remain fixed for comparisons. These choices are frozen per run; editing the project affects future runs only. Frequent previews increase runtime and frequent checkpoints increase disk activity.
+Under **Adjust training settings**, choose the checkpoint interval in steps, checkpoints to retain, preview interval, denoising steps, preview shapes and prompts. Defaults save and generate previews every 250 steps, retain eight step checkpoints, and use 30 denoising steps (40 for Qwen, 50 for new MOSS projects). Set the preview interval to zero to disable automatic previews. The backend also saves final weights. Prompts and seeds remain fixed for comparisons. These choices are frozen per run; editing the project affects future runs only. Frequent previews increase runtime and frequent checkpoints increase disk activity.
 
 **Pause & save** asks the installed AI Toolkit DiffusionTrainer to save weights and optimizer state, then stops the owned process and releases its GPU memory. **Resume checkpoint** uses that run's frozen data and configuration. **Cancel run** stops immediately and retains files; work after the last complete checkpoint is lost. Resume is blocked for incomplete or structurally damaged saves, and stops if the backend reports that it cannot load optimizer state. The toolkit retains one optimizer state for its latest checkpoint: older weight files remain available for inference, but arbitrary older-step optimizer resume is not offered. Backend resume restores weights, optimizer state and step, but resets configured learning rate and does not promise identical random/data-loader order.
 
@@ -234,10 +252,13 @@ After completion, **Continue training** is available in Results and the training
 
 New runs using a compatible installed DiffusionTrainer support **Save checkpoint now** and **Generate previews**. Older SDTrainer runs can pause at their next scheduled checkpoint; resuming upgrades their launch adapter to native controls without changing the frozen recipe. A pending pause can be withdrawn before process stopping begins. If Studio restarts with a trainer still alive, reconnect to its owning server; do not launch another trainer over it. Developers can attach an updated UI without interrupting an older owner using `python server.py --port <free-port> --data <same-data-directory> --owner-url http://127.0.0.1:<owner-port>`. Stop requests are forwarded to that owner after matching run ownership. Keep the owning server running until the trainer exits.
 
+With the updated bridge installed, clicking **Generate** in Prompt Studio during training offers three choices. **Pause training and generate** waits for the next checkpoint and its optimizer state, runs generation after the trainer exits, and resumes the same run when the ComfyUI queue is idle. **Queue generation after training completes** waits for successful completion, including across a manual pause. **Cancel** dismisses the request. Keep the submitting tab open until generation starts. If training finishes at its final checkpoint before a requested pause, generation proceeds and the run stays complete.
+
 ## Development and checks
 
 - `.venv\Scripts\python -m unittest discover -v` — persistence, caption concurrency, immutable export, trainer failure handling, recovery and HTTP checks.
-- `node --test tests/domain.test.mjs` — browser state rules and text escaping.
+- `npm test` — browser state rules, navigation storage, activity progress and text escaping.
+- `node tests/navigation.browser.mjs` — optional synthetic browser regression for project/screen transitions, reloads, delayed responses and retained edits. Requires Playwright and Edge; `LORA_BROWSER_MODULE` can point to a Playwright module and `LORA_TEST_PYTHON` selects Python. It serves an isolated static UI with mocked APIs and never connects to the running Studio. Disposable browser profiles stay under ignored `internal-tests/artifacts/navigation/`.
 
 The reproducible suite uses synthetic fixtures and creates disposable files under ignored `internal-tests/artifacts/unit/`. It does not require a live LLM, installed toolkit or existing internal scripts.
 
@@ -257,13 +278,53 @@ Core adapter modules live under `studio/`; the UI lives under `web/`. AI Toolkit
 
 ## Training results
 
+Before starting training, **Previews** on the Create screen offers independent
+checkboxes. **RAW (AI Toolkit)** starts checked for Krea 2. Other architectures
+label this option **Training base (AI Toolkit)**. **Prompt Studio workflow** starts
+unchecked. Enable it and select a compatible saved Create workflow.
+
+Workflow previews run at AI Toolkit's sampling boundaries, including the initial
+preview, configured intervals, final preview and **Generate previews now**. They
+use the run's frozen preview prompts and seed. **Workflow settings** offers the
+same model, LoRA loader, strength, size, steps and CFG controls as checkpoint
+comparison. Defaults use the saved workflow, with the live adapter at strength 1
+on the first compatible loader.
+
+During training, open **Dashboard → Checkpoint sampling** to switch either
+method on or off or edit the workflow settings. Both can run at one sampling
+point. Switch both off to skip previews, then re-enable either when needed.
+Each sampling point uses the settings saved when it begins. Edits made while
+images are rendering take effect at the next sampling point. The choices and
+workflow settings are saved with the run and carry through reload, resume and
+continuation. A preview interval of zero disables the sampling schedule for the
+whole run. Trainers launched before live controls were available gain them on
+their next supported resume or continuation.
+
+This requires the current [comparison bridge](../integrations/promptstudio/README.md)
+with training preview support. Update the bridge and restart ComfyUI after active
+work finishes. Studio pauses optimization, moves training models to CPU, generates
+the previews and waits for confirmed ComfyUI model unloading before restoring
+training. This adds transfer time and requires enough system RAM; optimizer state
+still uses GPU memory. Images appear in Dashboard and Results at their exact step.
+Temporary adapter copies are removed after successful previews. Failed preview
+records remain under ignored local state for diagnosis. A failed or unconfirmed
+submission stops training rather than silently repeating generation; inspect the
+run log and ComfyUI history before resuming. Existing checkpoints remain available.
+
+Exported standalone AI Toolkit bundles use only the AI Toolkit checkbox. Prompt
+Studio workflow previews require a run launched and supervised by LoRA Studio.
+
 The **Results** tab lists the final LoRA and every retained checkpoint for the selected run, with file sizes, **Download LoRA**, **Open location**, and full-size preview links. The run selector and selected tab survive a page refresh. When a run finishes while you are viewing its Dashboard or Create screen, Studio opens Results automatically; other editing screens stay in place. Older runs are available from Results and Runs & activity.
 
 Each checkpoint also has **Delete checkpoint**. Review the confirmation before permanently deleting its weights, matching sidecars, exact-step previews and thumbnails. Previews shared with another retained checkpoint are preserved. Deleting the latest save in an output folder also removes its optimizer/SNR state, so that save can no longer be resumed. Entire saved comparisons containing the checkpoint (including their retained weights and images) are removed; the confirmation reports how many. Dataset images, captions, frozen configuration, run history and other training checkpoints are preserved. Deletion is blocked while work is active or the run/comparison has an unresolved interrupted state, and a changed file set requires a new confirmation.
 
-**Compare checkpoints (Requires Prompt Studio)** opens a checkbox list with all complete checkpoints selected, Select all/none, a compatible **Create** workflow, model selectors when exposed, strength, prompt, and editable seeds. An optional baseline excludes the trained LoRA while preserving the workflow's supporting LoRAs. Optional resolution, steps and CFG overrides use workflow defaults when blank. The prompt is used directly, without LLM enhancement; each checkpoint uses the same seeds. Comparisons are limited to 128 cells.
+**Compare checkpoints (Requires Prompt Studio)** opens a checkbox list with all complete checkpoints selected, Select all/none, a compatible **Create** workflow, model selectors when exposed, strength, prompt, and editable seeds. An optional baseline excludes the trained LoRA while preserving the workflow's supporting LoRAs. Under **Generation settings**, size uses Prompt Studio's **Aspect ratio**, **Megapixels** (0.1–16) and **Multiple** (8–128 in steps of 4), defaulting to square, 1 MP and 32. Choose **Workflow default** to keep the workflow's resolution. Older drafts retain their exact saved dimensions until you select an aspect ratio. Size choices are remembered and disabled for workflows with fixed resolution. Steps and CFG use workflow defaults when blank. The prompt is used directly, without LLM enhancement; each checkpoint uses the same seeds. Comparisons are limited to 128 cells.
 
 The grid stays in Results, with progress, full-size images, local image/grid downloads, Stop after current image, Resume/retry failed, and Re-run comparison. Settings and results survive restarts. Re-run uses retained checkpoint snapshots, even after training retention removes originals. Only one local preparation/training/comparison job runs at a time. A lost queue response is reported as unconfirmed and is never silently resubmitted. Check ComfyUI history before creating a replacement in that case.
+
+When you reopen **Compare checkpoints** after continuing training, Studio selects the newly available checkpoints alongside your previous choices. You can uncheck any of them before generating the grid. **Re-run comparison** uses the original selection.
+
+Choose **Delete comparison** beside a saved comparison in Results or inside its grid. Confirm to permanently remove its generated images, local grid, settings and retained copies of the weights. The original training checkpoints remain available. If the comparison is running, choose **Stop after current image** and wait for it to finish first.
 
 Use **Cell size** above the comparison grid to resize previews, matching Prompt Studio's 120–420 px slider in 20 px steps (220 px by default). The display preference is remembered in this browser across comparisons and refreshes. Generated image resolution and downloaded grids keep their original settings.
 
@@ -272,3 +333,18 @@ While a comparison generates, Prompt Studio shows **Generating in LoRA studio**.
 Install the [optional Prompt Studio comparison bridge](../integrations/promptstudio/README.md) and restart both services after active jobs finish. It reads comparison snapshots directly from ignored `data/comparisons/`; it never copies checkpoints into ComfyUI's LoRA folders or creates a Prompt Studio plot/chat. Comparisons retain their own copies of selected weights and images, which consumes local disk space. Saved images remain viewable without Prompt Studio. Workflow discovery uses Prompt Studio's saved cache: refresh workflows there if no compatible Create workflow is listed. Unknown LoRA families and workflows requiring input images are excluded.
 
 Previews appear beside weights from the exact same training step. Baseline images and previews with no retained checkpoint appear separately, including when saving and sampling intervals differ. Missing previews and incomplete weight files are labelled explicitly. Results lists files still on disk; it cannot restore checkpoints already removed by AI Toolkit's retention policy. Folder actions open the run's local output directory on the computer running Studio. Failed, cancelled and paused runs keep their saved outputs available too.
+
+
+### Preparation details
+
+In Runs & activity, **View details** updates automatically during preparation.
+Every dataset image has a thumbnail (click to enlarge), its current or last stage,
+and expandable preparation data. Per-image stages retain each model request and
+response; direct llama.cpp connections also display the thinking stream when the
+model provides reasoning deltas. Other connections, including the current Prompt
+Studio bridge, show image/stage progress and the completed response instead.
+
+These details and streams stay in the private local `data/preparation-cache/`
+until LoRA Studio restarts, including after completion, failure or cancellation.
+Startup purges this temporary cache. Saved captions, projects and training outputs
+are independent of it and remain available.

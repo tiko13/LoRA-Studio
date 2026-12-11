@@ -7,6 +7,7 @@ import json
 from .learning_target import effective_description
 from . import style_preparation as styles
 from . import concept_preparation as concepts
+from .moss import CAPTION_GUIDANCE
 
 CATEGORY_VERSION = 1
 
@@ -79,6 +80,8 @@ CATEGORIES = {
 }
 
 MODEL_CAPTIONS = {
+    'moss_base': CAPTION_GUIDANCE,
+    'moss_sft': CAPTION_GUIDANCE,
     'krea2': 'Krea 2 Raw: use concise descriptive natural language with the trigger early. Keep spatial relationships and meaningful context; avoid quality slogans and keyword repetition. Train on Raw and evaluate saved adapters on Turbo; Raw training previews are not a final quality assessment.',
     'qwen21': 'Qwen Image 2.1: use descriptive natural language with explicit visible relationships. This is text-to-image training, so describe the resulting image, not an edit command. Transcribe relevant integral text only if legible and CHANGE; never infer it. Do not claim transparency from a checkerboard appearance.',
     'flux': 'FLUX.1 Dev: use concise natural-language descriptions with the trigger early and clear subject/context relationships. Keep sentence order; do not shuffle words or comma fragments. Avoid redundant quality tags.',

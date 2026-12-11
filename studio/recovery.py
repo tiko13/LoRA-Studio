@@ -33,7 +33,9 @@ def verified_identity(root, job):
     config = root / 'attempts' / f'{job.get("attempt", 1):03d}.json'
     if not config.is_file():
         config = root / 'config.json'
-    if (len(args) != 3 or Path(args[1]).name != 'run.py' or
+    valid_runner = len(args) == 3 and (Path(args[1]).name == 'run.py' or
+        Path(args[1]).resolve() == Path(__file__).with_name('toolkit_preview_runner.py').resolve())
+    if (not valid_runner or
             not Path(args[2]).is_absolute() or Path(args[2]).resolve() != config.resolve() or
             not processes.same_process(processes.identity(job['pid']), actual)):
         raise ValueError('Previous trainer identity could not be confirmed. No process was stopped or started.')

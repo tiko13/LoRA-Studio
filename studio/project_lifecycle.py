@@ -58,8 +58,9 @@ def delete_project(service, pid, value):
                                 job['id'] in service.cancel or job['id'] in service.reconnected or
                                 job.get('pid') and running(job['pid'])):
                             raise Conflict('Stop active work and resolve interrupted runs before deleting this session.')
-                    related = [c for job in jobs for c in (comparisons.list(job['id']) if comparisons else [])]
-                    if any(c['id'] in comparisons.active or c['status'] in {'preparing', 'running', 'stopping', 'interrupted'} for c in related):
+                    related = [c for job in jobs for c in (comparisons.list(job['id'], include_previews=True) if comparisons else [])]
+                    if any((not comparisons.preview_idle(comparisons.load(c['id']))) if c.get('kind') == 'training_preview'
+                           else c['id'] in comparisons.active or c['status'] in {'preparing', 'running', 'stopping', 'interrupted'} for c in related):
                         raise Conflict('Finish or resolve this session’s comparisons before deleting it.')
                     if value['delete_files']:
                         ids = [pid, *(j['id'] for j in jobs), *(c['id'] for c in related)]

@@ -16,6 +16,7 @@ from studio.domain import catalog, intent, intent_digest
 from studio.service import Service
 from studio.store import Conflict, PreparationLocked, EmptyProjectExists
 from studio.trainer import preflight
+from studio.dataset_status import dataset_status
 from studio import llm
 from studio import results
 from studio import checkpoint_actions
@@ -93,6 +94,11 @@ def make_server(port=8787, data=None, owner_url=None, *, restart_enabled=False):
                         raise ValueError("Invalid path")
                     return self.file(path)
                 route = parts[1:]
+                if route[:1] == ['generation-handoff'] and service.handoff:
+                    if len(route) == 1 and self.command == 'GET':
+                        return self.respond(service.handoff.status())
+                    if len(route) == 2 and self.command == 'POST':
+                        return self.respond(service.handoff.action(route[1], value))
                 if route == ['runtime'] and self.command == 'GET':
                     return self.respond(self.server.lifecycle.status())
                 if route == ['restart'] and self.command == 'POST':
@@ -109,6 +115,8 @@ def make_server(port=8787, data=None, owner_url=None, *, restart_enabled=False):
                     if len(route) == 2 and self.command == 'GET':
                         return self.respond(service.comparisons.public(service.comparisons.load(identity)))
                     if len(route) == 3 and self.command == 'POST':
+                        if route[2] == 'delete':
+                            return self.respond(service.comparisons.delete(identity))
                         return self.respond(service.comparisons.action(identity, route[2]), 202)
                     if len(route) == 3 and route[2] == 'grid' and self.command == 'GET':
                         return self.file(service.comparisons.composite(identity), download=True)
@@ -119,6 +127,12 @@ def make_server(port=8787, data=None, owner_url=None, *, restart_enabled=False):
                     return self.respond({"app": "lora-studio", "catalog": catalog(), "projects": service.store.projects(), "settings": service.settings(), 'presets': service.store.presets(), 'onboarding': service.setup.status()})
                 if route == ['setup'] and self.command == 'GET':
                     return self.respond(service.setup.status())
+                if route == ['toolkit', 'update'] and self.command == 'GET':
+                    return self.respond(service.toolkit_updates.status())
+                if route == ['toolkit', 'update', 'check'] and self.command == 'POST':
+                    return self.respond(service.toolkit_updates.status(force=True), 202)
+                if route == ['toolkit', 'update'] and self.command == 'POST':
+                    return self.respond(service.toolkit_updates.start(value.get('settings_revision')), 202)
                 if route == ['setup', 'check'] and self.command == 'POST':
                     return self.respond(service.setup.check())
                 if route == ['setup', 'vision'] and self.command == 'POST':
@@ -135,6 +149,8 @@ def make_server(port=8787, data=None, owner_url=None, *, restart_enabled=False):
                     return self.respond(service.setup.install_promptstudio(value.get('acknowledged'), value.get('expected_url')), 202)
                 if route == ['llm', 'profiles'] and self.command == 'GET':
                     return self.respond(llm.backend(service.settings()).profiles())
+                if route == ['llm', 'thinking'] and self.command == 'POST':
+                    return self.respond(service.llm_thinking_options(value))
                 if route == ['llm', 'profile'] and self.command == 'POST':
                     return self.respond(service.llm_profile(value))
                 if route == ['llm', 'pick-file'] and self.command == 'POST':
@@ -142,9 +158,9 @@ def make_server(port=8787, data=None, owner_url=None, *, restart_enabled=False):
                 if len(route) == 3 and route[:2] == ['llm', 'server'] and self.command == 'POST':
                     return self.respond(service.llm_process(route[2]))
                 if route == ['activity'] and self.command == 'GET':
-                    keys = ('id', 'project', 'kind', 'status', 'phase', 'created', 'pid')
-                    return self.respond({'jobs': [{k: j[k] for k in keys if k in j}
-                                                 for j in service.store.items('jobs') if j['kind'] == 'train']})
+                    keys = ('id', 'project', 'kind', 'status', 'phase', 'created', 'pid', 'total', 'completed', 'observed')
+                    return self.respond({'scope': 'all', 'jobs': [{k: j[k] for k in keys if k in j}
+                                                 for j in service.store.items('jobs')]})
                 if route == ['presets'] and self.command == 'GET':
                     return self.respond({'presets': service.store.presets()})
                 if route == ["settings"] and self.command == "PUT":
@@ -160,11 +176,14 @@ def make_server(port=8787, data=None, owner_url=None, *, restart_enabled=False):
                 if len(route) >= 2 and route[0] == "projects":
                     pid = route[1]
                     project = service.store.project(pid)
+                    if len(route) == 3 and route[2] == 'preview-workflows' and self.command == 'GET':
+                        return self.respond({'workflows': service.comparisons.workflow_catalog(project['model'], training=True)})
                     if len(route) == 2:
                         if self.command == "PUT":
                             return self.respond(service.store.save_project(value, pid))
                         images = service.dataset(pid)
                         return self.respond({"project": project, "images": images, "jobs": service.store.items("jobs", pid),
+                                             "dataset_status": dataset_status(project, images),
                                              "intent": intent(project), "intent_digest": intent_digest(project),
                                              "preflight": preflight(project, images, service.settings()),
                                              "automatic_preflight": preflight(project, images, service.settings(),automatic=True,preparing=True)})
@@ -177,6 +196,8 @@ def make_server(port=8787, data=None, owner_url=None, *, restart_enabled=False):
                         if action == 'copy':
                             return self.respond(service.copy_project(pid), 201)
                         service.store.assert_editable(pid)
+                        if action == 'approve-all':
+                            return self.respond(service.approve_all(pid, value))
                         if action == 'preset':
                             return self.respond(service.apply_training_preset(pid, value))
                         if action == 'sample-prompts':
@@ -199,6 +220,8 @@ def make_server(port=8787, data=None, owner_url=None, *, restart_enabled=False):
                             return self.respond(service.prepare(pid, action == "train"), 202)
                 if len(route) >= 2 and route[0] == "images":
                     item = service.store.item("images", route[1])
+                    if len(route) == 3 and route[2] == 'thumbnail' and self.command == 'GET':
+                        return self.file(service.thumbnail(route[1]))
                     if len(route) == 3 and route[2] == "preview" and self.command == "POST":
                         return self.respond(service.preview(route[1], value.get("preparation"), value.get('object_target')))
                     if self.command == "PUT":
@@ -206,7 +229,16 @@ def make_server(port=8787, data=None, owner_url=None, *, restart_enabled=False):
                     return self.file(service.image_path(item))
                 if len(route) >= 2 and route[0] == "jobs":
                     job = service.store.item("jobs", route[1])
+                    if len(route) == 3 and route[2] == 'preview-workflows' and self.command == 'GET':
+                        project = service.comparisons.frozen_project(job['id'])
+                        return self.respond({'workflows': service.comparisons.workflow_catalog(project['model'], training=True)})
                     if len(route) == 3 and self.command == 'POST':
+                        if route[2] == 'preview-controls':
+                            from studio.workflow_previews import update_controls
+                            return self.respond(update_controls(service.comparisons, job['id'], value))
+                        if route[2] == 'workflow-preview':
+                            from studio.workflow_previews import generate
+                            return self.respond(generate(service.comparisons, job['id'], value))
                         if route[2] == 'checkpoint-delete-plan':
                             return self.respond(checkpoint_actions.delete_checkpoint(service, job['id'], value.get('path')))
                         if route[2] == 'delete-checkpoint':
@@ -234,10 +266,13 @@ def make_server(port=8787, data=None, owner_url=None, *, restart_enabled=False):
                         return self.respond(service.save_training_preset(job['id'], value), 201)
                     if len(route) == 3 and route[2] == 'monitor' and self.command == 'GET':
                         return self.respond(service.monitor.snapshot(job['id']))
+                    if len(route) == 3 and route[2] == 'preparation' and self.command == 'GET':
+                        return self.respond({'job': job, 'preparation': service.preparation_progress.snapshot(job['id'])})
                     if len(route) == 3 and route[2] in {'pause', 'resume', 'cancel', 'continue', 'save', 'sample', 'extend'} and self.command == 'POST':
                         return self.respond(service.monitor.action(job['id'], route[2], value), 202)
                     if len(route) == 2:
-                        return self.respond({"job": job, "files": service.run_files(job["id"])})
+                        return self.respond({"job": job, "files": service.run_files(job["id"]),
+                                             "preparation": service.preparation_progress.snapshot(job['id'])})
                     if route[2] == "stop" and self.command == "POST":
                         return self.respond(service.stop(job["id"]))
                     if route[2] == "recover" and self.command == "POST":
@@ -267,6 +302,8 @@ def make_server(port=8787, data=None, owner_url=None, *, restart_enabled=False):
         do_GET = do_POST = do_PUT = dispatch
     class StudioServer(ThreadingHTTPServer):
         def server_close(self):
+            if service.handoff:
+                service.handoff.close()
             service.comparisons.close()
             if service._setup is not None:
                 service._setup.close()
@@ -281,6 +318,8 @@ def make_server(port=8787, data=None, owner_url=None, *, restart_enabled=False):
     # Bind first: a duplicate launcher must not reconcile the live owner's jobs.
     service = Service(data or ROOT / "data", owner_url=owner_url)
     service.comparisons = Comparisons(service, f'http://127.0.0.1:{server.server_port}')
+    from studio.generation_handoff import GenerationHandoff
+    service.handoff = None if owner_url else GenerationHandoff(service, announce=bool(port))
     server.service = service
     server.lifecycle = Lifecycle(service, restart_enabled)
     settings = service.settings()

@@ -97,6 +97,97 @@ class ComparisonCase(unittest.TestCase):
         with self.assertRaises(ValueError): self.manager.directory('../escape')
         with self.assertRaises(KeyError): self.manager.image(data['id'], '../../studio.sqlite3')
 
+    def test_delete_removes_comparison_files_and_preserves_run_and_other_comparisons(self):
+        data, other = self.create(), self.create()
+        identity = data['id']
+        self.manager.freeze(data)
+        root = self.manager.directory(identity)
+        (root / 'images' / 'cell.png').write_bytes(b'synthetic image')
+        (root / 'grid.png').write_bytes(b'synthetic grid')
+        token = self.manager.grant(identity, data['columns'][1]['digest'])
+        self.manager.save({**data, 'status': 'complete'})
+        self.assertTrue(self.manager.delete(identity)['deleted'])
+        self.assertFalse(root.exists())
+        self.assertEqual([c['id'] for c in self.manager.list(self.job['id'])], [other['id']])
+        self.assertTrue(all((self.run / path).is_file() for path in self.value['checkpoints']))
+        with self.assertRaises(KeyError): self.manager.capability(token)
+
+    def test_delete_guards_and_retry_after_file_lock(self):
+        data = self.create()
+        identity = data['id']
+        with self.assertRaises(Conflict): self.manager.delete(identity)
+        self.manager.save({**data, 'status': 'complete', 'kind': 'training_preview'})
+        with self.assertRaises(ValueError): self.manager.delete(identity)
+        self.manager.save({**data, 'status': 'stopped'})
+        self.manager.active.add(identity)
+        with self.assertRaises(Conflict): self.manager.delete(identity)
+        self.manager.active.clear()
+        with patch('studio.comparisons.shutil.rmtree', side_effect=PermissionError):
+            with self.assertRaisesRegex(Conflict, 'retry Delete comparison'): self.manager.delete(identity)
+        self.assertEqual(self.manager.load(identity)['status'], 'deleting')
+        with self.assertRaises(Conflict): self.manager.action(identity, 'rerun')
+        self.assertTrue(self.manager.delete(identity)['deleted'])
+
+    def test_interrupted_submission_can_be_deleted_once_queue_is_idle(self):
+        data = self.create()
+        data['cells'][0]['status'] = 'submitting'
+        self.manager.save({**data, 'status': 'interrupted'})
+        with patch('studio.comparisons.request', side_effect=[{'queue_running': [1]}, {}]):
+            with self.assertRaises(Conflict): self.manager.delete(data['id'])
+        with patch('studio.comparisons.request', side_effect=[{}, {}]):
+            self.assertTrue(self.manager.delete(data['id'])['deleted'])
+
+    def test_native_size_selection_clears_overrides_and_survives_reload(self):
+        p = profile()
+        p['snapshot']['output']['4']['inputs'].update(width=['1', 2], height=['1', 3])
+        p['snapshot']['output']['1']['inputs'].update(resolution_width=512, resolution_height=768)
+        self.catalog['workflows'] = [supported_profile(p, 'krea2')]
+        self.value.update(aspect_ratio='16:9 (Widescreen)', megapixels=1.5)
+        data = self.create()
+        self.assertEqual(data['settings']['multiple'], 32)
+        before = copy.deepcopy(data['profile'])
+        for cell in data['cells']:
+            inputs = cell_graph(data, cell)['1']['inputs']
+            self.assertEqual((inputs['aspect_ratio'], inputs['megapixels'], inputs['multiple']),
+                             ('16:9 (Widescreen)', 1.5, 32))
+            self.assertEqual((inputs['resolution_width'], inputs['resolution_height']), (0, 0))
+        self.assertEqual(data['profile'], before)
+        # Non-32 multiples are accepted and passed to the native prompt node.
+        self.value.update(multiple=12)
+        data = self.create()
+        self.assertEqual(cell_graph(data, data['cells'][0])['1']['inputs']['multiple'], 12)
+
+    def test_size_validation_rejects_invalid_or_fixed_workflow_overrides(self):
+        valid = dict(aspect_ratio='1:1 (Square)', megapixels=1, multiple=32)
+        with patch.object(self.manager, 'catalog', return_value=self.catalog):
+            with self.assertRaisesRegex(ValueError, 'does not expose resolution'):
+                self.manager.start(self.job['id'], {**self.value, **valid})
+        p = profile()
+        p['snapshot']['output']['4']['inputs'].update(width=['1', 2], height=['1', 3])
+        self.catalog['workflows'] = [supported_profile(p, 'krea2')]
+        for change in [dict(aspect_ratio='4:5'), dict(aspect_ratio=[]), dict(megapixels=True),
+                       dict(megapixels=float('nan')), dict(megapixels=0), dict(megapixels=17),
+                       dict(multiple=True), dict(multiple=32.0), dict(multiple=10),
+                       dict(multiple=0), dict(multiple=132), dict(width=512, height=512)]:
+            with self.subTest(change=change), patch.object(self.manager, 'catalog', return_value=self.catalog):
+                with self.assertRaises(ValueError):
+                    self.manager.start(self.job['id'], {**self.value, **valid, **change})
+                self.assertFalse(self.service.job_lock.locked())
+
+    def test_legacy_dimensions_and_workflow_defaults_stay_exact(self):
+        p = profile()
+        p['snapshot']['output']['4']['inputs'].update(width=['1', 2], height=['1', 3])
+        p['snapshot']['output']['1']['inputs'].update(aspect_ratio='3:2 (Photo)', megapixels=2,
+                                                     multiple=64, resolution_width=768, resolution_height=512)
+        self.catalog['workflows'] = [supported_profile(p, 'krea2')]
+        data = self.create()
+        inputs = cell_graph(data, data['cells'][0])['1']['inputs']
+        self.assertEqual((inputs['resolution_width'], inputs['resolution_height']), (768, 512))
+        self.value.update(width=1024, height=1536)
+        data = self.create()
+        inputs = cell_graph(data, data['cells'][0])['1']['inputs']
+        self.assertEqual((inputs['resolution_width'], inputs['resolution_height']), (1024, 1536))
+
     def test_validation_and_training_exclusion_release_reservation(self):
         for key, val in [('seeds', [-1]), ('seeds', [True]), ('strength', float('nan')),
                          ('checkpoints', ['../outside.safetensors']), ('width', 513), ('seeds', list(range(129)))]:
@@ -197,7 +288,10 @@ class ComparisonCase(unittest.TestCase):
             copied = self.manager.action(data['id'], 'rerun')
         self.service.job_lock.release()
         repeated = self.manager.load(copied['id'])
+        self.manager.save({**data, 'status': 'complete'})
+        with self.assertRaisesRegex(Conflict, 're-run'): self.manager.delete(data['id'])
         self.manager.freeze(repeated)
+        self.assertTrue(self.manager.delete(data['id'])['deleted'])
         self.assertEqual(repeated['settings'], data['settings'])
         self.assertNotEqual(repeated['id'], data['id'])
         self.assertTrue(all(c['status'] == 'pending' for c in repeated['cells']))

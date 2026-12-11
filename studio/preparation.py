@@ -90,6 +90,10 @@ def dataset_advisories(project, images):
     return flags
 
 PROFILES = {
+    "moss_base": {"default": 1024, "multiple": 16, "maximum": 2048,
+                  "note": "MOSS Base: start at 1024 with aspect-ratio buckets. Higher targets are experimental; compare checkpoints on the intended inference model."},
+    "moss_sft": {"default": 1024, "multiple": 16, "maximum": 2048,
+                 "note": "MOSS SFT: start at 1024 with aspect-ratio buckets. Training and built-in previews both use SFT."},
     "krea2": {"default": 1024, "multiple": 16, "maximum": 2048,
               "note": "Train on Raw; evaluate on Turbo. 1024 is the recommended starting target. Higher targets are experimental."},
     "qwen21": {"default": 1024, "multiple": 32, "maximum": 2048,

@@ -12,6 +12,10 @@ LoRA Studio restricts provider hosts to loopback and binds runtime paths to
 its ignored data/llm folder. Its adapter supplies application lifecycle and UI.
 No runtime import from an installed Prompt Studio checkout is needed.
 
+Local adaptation: the llama.cpp SSE reader accepts an optional `delta_hook`
+and forwards reasoning/content deltas to LoRA Studio's temporary preparation
+cache. Payloads, completion validation and provider scheduling are unchanged.
+
 SHA-256 of source files used for this snapshot:
 
 - `nodes.py`: `e3c885580a6302d1e089407622ee94d390b1798998b099ae041f4e04b4418104`

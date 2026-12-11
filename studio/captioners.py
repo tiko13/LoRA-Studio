@@ -12,6 +12,7 @@ from PIL import Image
 from .integrations import request
 from .processes import terminate_tree
 from .categories import observation_instruction
+from . import moss
 
 CAPTION_SOURCES = {"connected", "joycaption", "custom"}
 RAW_CAPTION_PROMPT = (
@@ -25,7 +26,10 @@ RAW_CAPTION_PROMPT = (
 
 
 def raw_caption_instruction(project):
-    return RAW_CAPTION_PROMPT if project['kind'] == 'character' else observation_instruction(project)
+    prompt = RAW_CAPTION_PROMPT if project['kind'] == 'character' else observation_instruction(project)
+    if project['model'] in moss.MODEL_IDS:
+        prompt += ' MOSS Image benefits from detailed factual descriptions: include visible composition, spatial relationships, setting, colours and lighting without guessing.'
+    return prompt
 
 def joy_image(data):
     """Match JoyCaption Beta One's SiglipImageProcessor; never change dataset originals."""
